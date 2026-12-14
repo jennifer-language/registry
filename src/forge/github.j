@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -67,7 +67,7 @@ func hostFor(cfg as forge.Config) {
  * @param url {string} the repository URL
  * @return {bool} true when this forge should handle it
  */
-export func handlesUrl(cfg as forge.Config, url as string) {
+export func handlesUrl(cfg as forge.Config, url as string) as bool {
     return forge.hostOf($url) == hostFor($cfg);
 }
 
@@ -76,7 +76,7 @@ export func handlesUrl(cfg as forge.Config, url as string) {
  * @param doc {json.Value} the decoded `/repos/{owner}/{repo}` response
  * @return {forge.Permission} granted, refused, or unknown
  */
-export func permissionFrom(doc as json.Value) {
+export func permissionFrom(doc as json.Value) as forge.Permission {
     if (not json.has($doc, "/permissions")) {
         return forge.unknown("the forge returned no permissions for this caller");
     }
@@ -94,7 +94,7 @@ export func permissionFrom(doc as json.Value) {
  * @param doc {json.Value} the decoded response
  * @return {forge.Repo} the immutable identity of the repository
  */
-export func repoFrom(doc as json.Value) {
+export func repoFrom(doc as json.Value) as forge.Repo {
     def ownerId as string init "";
     if (json.has($doc, "/owner/id")) {
         $ownerId = convert.toString(json.asInt($doc, "/owner/id"));
@@ -122,11 +122,25 @@ export func repoFrom(doc as json.Value) {
  * @param doc {json.Value} the decoded `/git/ref/tags/{tag}` response
  * @return {string} the object SHA the ref names, or ""
  */
-export func refTargetFrom(doc as json.Value) {
+export func refTargetFrom(doc as json.Value) as string {
     if (not json.has($doc, "/object/sha")) {
         return "";
     }
     return json.asString($doc, "/object/sha");
+}
+
+/**
+ * The type of the object a ref or tag-object payload names: "commit", "tag",
+ * "tree" or "blob", or "" when it names none. Pure.
+ * @param doc {json.Value} the decoded `/git/ref/...` or `/git/tags/...` response
+ * @return {string} the object type, or ""
+ */
+export func refTypeFrom(doc as json.Value) as string {
+    if (not json.has($doc, "/object/type") or
+        not (json.typeOf($doc, "/object/type") == "string")) {
+        return "";
+    }
+    return json.asString($doc, "/object/type");
 }
 
 func get(cfg as forge.Config, path as string, callerToken as string) {
@@ -177,7 +191,8 @@ func failed(cfg as forge.Config, res as http.Response, callerToken as string, me
         status: $f.status,
         retryAfter: $f.retryAfter,
         credential: $f.credential,
-        said: $f.said
+        said: $f.said,
+        step: $f.step
     };
 }
 
@@ -189,7 +204,8 @@ func complained(message as string) {
         status: 0,
         retryAfter: 0,
         credential: "",
-        said: ""
+        said: "",
+        step: ""
     };
 }
 
@@ -219,29 +235,75 @@ func handles(cfg as forge.Config, url as string) {
     return handlesUrl($cfg, $url);
 }
 
+# tagRefused is `forge.notCommit`, rebuilt as a literal so lint sees what is
+# thrown.
+func tagRefused(tag as string, what as string) {
+    def f as forge.ForgeError init forge.notCommit($tag, $what);
+    return forge.ForgeError{
+        kind: $f.kind,
+        message: $f.message,
+        status: $f.status,
+        retryAfter: $f.retryAfter,
+        credential: $f.credential,
+        said: $f.said,
+        step: $f.step
+    };
+}
+
 func resolveTag(cfg as forge.Config, url as string, tag as string) {
     def res as http.Response init get(
         $cfg,
         repoPath($url) + "/git/ref/tags/" + forge.encodeSegments($tag),
         "");
     if (not ($res.status == 200)) {
-        throw failed(
+        def f as forge.ForgeError init failed(
             $cfg,
             $res,
             "",
             "could not resolve the tag " + $tag + ": the forge answered " +
                 convert.toString($res.status));
+        $f.step = forge.TAG_UNRESOLVED;
+        throw $f;
     }
-    def sha as string init refTargetFrom(json.decode($res.body));
-    # An annotated tag names a tag object; dereference it to the commit.
-    def obj as http.Response init get($cfg, repoPath($url) + "/git/tags/" + $sha, "");
-    if ($obj.status == 200) {
-        def deref as json.Value init json.decode($obj.body);
-        if (json.has($deref, "/object/sha")) {
-            return json.asString($deref, "/object/sha");
+    def target as json.Value init json.decode($res.body);
+    # An annotated tag names a tag object, which may name another; each is
+    # followed until a commit, at most `MAX_TAG_DEPTH` times. A dereference that
+    # fails is the forge's (503): a tag object's id is never taken for the commit.
+    def depth as int init 0;
+    while (refTypeFrom($target) == "tag") {
+        if ($depth == forge.MAX_TAG_DEPTH) {
+            throw tagRefused(
+                $tag,
+                "more than " + convert.toString(forge.MAX_TAG_DEPTH) + " nested tag objects");
         }
+        $depth = $depth + 1;
+        def sha as string init refTargetFrom($target);
+        if (not forge.isObjectId($sha)) {
+            throw complained("the forge named no usable tag object for " + $tag);
+        }
+        def obj as http.Response init get($cfg, repoPath($url) + "/git/tags/" + $sha, "");
+        if (not ($obj.status == 200)) {
+            # The tag resolved, so its object not answering is the forge's
+            # fault, never `ABSENT`.
+            def f as forge.ForgeError init failed(
+                $cfg,
+                $obj,
+                "",
+                "could not read the tag object of " + $tag + ": the forge answered " +
+                    convert.toString($obj.status));
+            $f.kind = "forge";
+            throw $f;
+        }
+        $target = json.decode($obj.body);
     }
-    return $sha;
+    def kind as string init refTypeFrom($target);
+    if ($kind == "") {
+        throw complained("the forge named no object type for the tag " + $tag);
+    }
+    if (not ($kind == "commit")) {
+        throw tagRefused($tag, "a " + $kind);
+    }
+    return refTargetFrom($target);
 }
 
 func readFile(cfg as forge.Config, url as string, commit as string, path as string) {
@@ -312,6 +374,16 @@ func permission(cfg as forge.Config, url as string, callerToken as string) {
         if (forge.rateLimitWait($res.status, $res.headers, nowSeconds()) > 0) {
             throw failed($cfg, $res, $callerToken, "the forge is rate-limiting permission checks");
         }
+        # A forge that failed has not said no: the publish is a 503 (5.7), not
+        # a refusal.
+        if ($res.status >= 500) {
+            throw failed(
+                $cfg,
+                $res,
+                $callerToken,
+                "the forge answered " + convert.toString($res.status) +
+                    " when asked about push access");
+        }
         return forge.unknown("the forge answered " + convert.toString($res.status) +
             " when asked about this repository");
     }
@@ -334,6 +406,16 @@ func permissionFor(cfg as forge.Config, url as string, username as string) {
         # A rate limit says nothing about access: the publish is a 503, not a refusal.
         if (forge.rateLimitWait($res.status, $res.headers, nowSeconds()) > 0) {
             throw failed($cfg, $res, "", "the forge is rate-limiting permission checks");
+        }
+        # A forge that failed has not said no: the publish is a 503 (5.7), not
+        # a refusal.
+        if ($res.status >= 500) {
+            throw failed(
+                $cfg,
+                $res,
+                "",
+                "the forge answered " + convert.toString($res.status) +
+                    " when asked about push access");
         }
         return forge.unknown("the forge answered " + convert.toString($res.status) +
             " when asked what " + $username + " may do in this repository");
@@ -404,7 +486,7 @@ func accountById(cfg as forge.Config, id as string) {
     return $found;
 }
 
-export func forge() {
+export func forge() as forge.Forge {
     return forge.Forge{
         name: "github",
         handles: handles,

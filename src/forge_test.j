@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for forge.j, the shared interface. Run with:
 #
 #     jennifer test src/forge_test.j
 
 use testing;
+use strings;
 
 func testHostOfHandlesTheOrdinaryCase() {
     testing.assertEqual(hostOf("https://github.com/acme/deck.git"), "github.com");
@@ -410,4 +411,39 @@ func testWhatTheForgeSaidIsPrintableAndNeverTheToken() {
     testing.assertEqual(saidBy('{"message":"bad token ghp_secret123"}', "ghp_secret123"), "");
     testing.assertEqual(len(saidBy('{"message":"' + strings.replicate("y", 400) + '"}', "")), 203);
     testing.assertEqual(saidBy("<html>", ""), "");
+}
+
+func testALongRepositoryOrTagIsRefusedUnquoted() {
+    # H4: a 63 KB field was parsed, quoted in the refusal and logged whole
+    def long as string init "https://github.com/a/" + strings.replicate("b", MAX_REQUEST_FIELD);
+    def why as string init repositoryProblem($long);
+    testing.assertContains($why, "longer than");
+    testing.assertTrue(len($why) < 100);
+    testing.assertContains(
+        tagProblem(strings.replicate("v", MAX_REQUEST_FIELD + 1)),
+        "longer than");
+    testing.assertEqual(tagProblem(strings.replicate("v", MAX_REQUEST_FIELD)), "");
+}
+
+func testAnObjectIdIsFullLowercaseHex() {
+    testing.assertTrue(isObjectId(strings.replicate("a", 40)));
+    testing.assertTrue(isObjectId(strings.replicate("0", 64)));
+    testing.assertFalse(isObjectId(strings.replicate("A", 40)));
+    testing.assertFalse(isObjectId("abc"));
+    testing.assertFalse(isObjectId("../" + strings.replicate("a", 37)));
+}
+
+func testAPaddedRepositoryOrTagIsRefusedNotTrimmed() {
+    # M5: the URL was validated trimmed but recorded as sent
+    for (def url in [
+        " https://github.com/acme/deck",
+        "https://github.com/acme/deck\n",
+        "https://github.com/acme/deck\t",
+        " https://github.com/acme/deck"
+    ]) {
+        testing.assertContains(repositoryProblem($url), "whitespace");
+    }
+    for (def tag in [" v1.0.0", "v1.0.0 ", "v1.0.0\n", "v1.0.0 "]) {
+        testing.assertFalse(tagProblem($tag) == "");
+    }
 }

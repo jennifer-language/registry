@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for the GitHub forge. Run with:
 #
@@ -13,6 +13,8 @@ use testing;
 use json;
 use httpd;
 use task;
+use strings;
+use convert;
 
 func cfg() {
     return forge.Config{
@@ -194,4 +196,206 @@ func testARefusedServiceTokenIsTheRegistrys() {
     testing.assertEqual($credential, forge.REGISTRY_CRED);
     testing.assertTrue($refused);
     testing.assertContains($said, "organization forbids access via a fine-grained");
+}
+
+# --- tag resolution against a mock forge, on loopback (H6) ---------------------
+
+# serveUntilShut answers every request until the server shuts down: the first
+# `[suffix, status, body]` whose suffix ends the path, else 404. Returns how many
+# requests it served.
+func serveUntilShut(srv as httpd.Server, answers as list of list of string) {
+    def served as int init 0;
+    while (true) { # lint-disable: L105
+        def req as httpd.Request;
+        try {
+            $req = httpd.accept($srv);
+        } catch (err) {
+            return $served;
+        }
+        $served = $served + 1;
+        httpd.setHeader($req, "Content-Type", "application/json");
+        def status as int init 404;
+        def body as string init '{"message":"Not Found"}';
+        for (def a in $answers) {
+            if (strings.endsWith(httpd.path($req), $a[0])) {
+                $status = convert.toInt($a[1]);
+                $body = $a[2];
+                break;
+            }
+        }
+        httpd.respond($req, $status, $body);
+    }
+    return $served;
+}
+
+# Tag resolution's outcome against a mock: the commit, or the error's kind and
+# status, and how many requests it made.
+def struct Resolved {
+    commit as string,
+    kind as string,
+    status as int,
+    step as string,
+    calls as int
+};
+
+func resolvedBy(answers as list of list of string) {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    def server as task of int init spawn {
+        return serveUntilShut($srv, $answers);
+    };
+    def c as forge.Config init cfg();
+    $c.baseUrl = "http://" + httpd.address($srv);
+    def out as Resolved init Resolved{commit: "", kind: "", status: 0, step: "", calls: 0};
+    try {
+        $out.commit = resolveTag($c, "https://github.com/acme/tool", "v1.0.0");
+    } catch (e) {
+        $out.kind = $e.kind;
+        if ($e.kind == "forge" or $e.kind == forge.ABSENT) {
+            $out.status = $e.status;
+            $out.step = $e.step;
+        }
+    }
+    httpd.shutdown($srv);
+    $out.calls = task.wait($server);
+    return $out;
+}
+
+def const TAG_A as string init "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+def const TAG_B as string init "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+def const COMMIT as string init "cccccccccccccccccccccccccccccccccccccccc";
+def const TREE as string init "dddddddddddddddddddddddddddddddddddddddd";
+
+func object(sha as string, kind as string) {
+    return '{"object":{"sha":"' + $sha + '","type":"' + $kind + '"}}';
+}
+
+func testALightweightTagIsItsCommitInOneCall() {
+    def r as Resolved init resolvedBy([["/git/ref/tags/v1.0.0", "200", object(COMMIT, "commit")]]);
+    testing.assertEqual($r.commit, COMMIT);
+    testing.assertEqual($r.calls, 1);
+}
+
+func testATagObjectIsFollowedToItsCommit() {
+    def r as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")],
+        ["/git/tags/" + TAG_A, "200", object(COMMIT, "commit")]
+    ]);
+    testing.assertEqual($r.commit, COMMIT);
+}
+
+func testATagOfATagIsFollowedToItsCommit() {
+    # the inner tag object's id must never become the pin
+    def r as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")],
+        ["/git/tags/" + TAG_A, "200", object(TAG_B, "tag")],
+        ["/git/tags/" + TAG_B, "200", object(COMMIT, "commit")]
+    ]);
+    testing.assertEqual($r.kind, "");
+    testing.assertEqual($r.commit, COMMIT);
+}
+
+func testATagObjectThatCannotBeReadIsAnUpstreamFailure() {
+    # 2026-12-06: a 500 on the dereference recorded the tag object as the pin
+    def r as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")],
+        ["/git/tags/" + TAG_A, "500", '{"message":"Server Error"}']
+    ]);
+    testing.assertEqual($r.commit, "");
+    testing.assertEqual($r.kind, "forge");
+    testing.assertEqual($r.status, 500);
+}
+
+func testAVanishedTagObjectIsNotAbsent() {
+    # the tag resolved, so a 404 on its object is the forge's, not the publisher's
+    def r as Resolved init resolvedBy([["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")]]);
+    testing.assertEqual($r.kind, "forge");
+    testing.assertEqual($r.status, 404);
+}
+
+func testATagOfATreeIsRefused() {
+    def r as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")],
+        ["/git/tags/" + TAG_A, "200", object(TREE, "tree")]
+    ]);
+    testing.assertEqual($r.commit, "");
+    testing.assertEqual($r.kind, forge.NOT_COMMIT);
+}
+
+func testARefToABlobIsRefused() {
+    def r as Resolved init resolvedBy([["/git/ref/tags/v1.0.0", "200", object(TREE, "blob")]]);
+    testing.assertEqual($r.kind, forge.NOT_COMMIT);
+}
+
+func testAnEndlessTagChainIsRefused() {
+    # every tag object names itself: refused after MAX_TAG_DEPTH dereferences
+    def r as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")],
+        ["/git/tags/" + TAG_A, "200", object(TAG_A, "tag")]
+    ]);
+    testing.assertEqual($r.kind, forge.NOT_COMMIT);
+    testing.assertEqual($r.calls, 1 + forge.MAX_TAG_DEPTH);
+}
+
+func testRefTypeIsRead() {
+    testing.assertEqual(refTypeFrom(doc(object(TAG_A, "tag"))), "tag");
+    testing.assertEqual(refTypeFrom(doc('{"object":{"sha":"x"}}')), "");
+}
+
+# serveStatus answers `count` requests with one status and a JSON message.
+func serveStatus(srv as httpd.Server, count as int, status as int) {
+    for (def i in 0..$count) {
+        def req as httpd.Request init httpd.accept($srv);
+        httpd.setHeader($req, "Content-Type", "application/json; charset=utf-8");
+        httpd.respond($req, $status, '{"message":"Server Error"}');
+    }
+    return null;
+}
+
+func testAFailingForgeIsNotAPermissionAnswer() {
+    # M4a: a 5xx during the permission check throws (the publish answers 503);
+    # it used to be "unknown", which the publish refused with 403
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def server as task of null init spawn {
+        return serveStatus($srv, 2, 502);
+    };
+    def c as forge.Config init cfg();
+    $c.baseUrl = "http://" + httpd.address($srv);
+    $c.apiToken = "service-token";
+    def repoUrl as string init "https://github.com/acme/deck";
+    def kinds as list of string init [];
+    try {
+        def p as forge.Permission init permission($c, $repoUrl, "caller-token");
+        $kinds[] = "answered known=" + convert.toString($p.known);
+    } catch (e) {
+        $kinds[] = $e.kind + " " + convert.toString($e.status);
+    }
+    try {
+        def q as forge.Permission init permissionFor($c, $repoUrl, "alice");
+        $kinds[] = "answered known=" + convert.toString($q.known);
+    } catch (e) {
+        $kinds[] = $e.kind + " " + convert.toString($e.status);
+    }
+    task.wait($server);
+    testing.assertEqual($kinds, ["forge 502", "forge 502"]);
+}
+
+func testATagTheForgeDoesNotHaveReportsTheStep() {
+    # publishview words "push it there first" by the step, never the message
+    def r as Resolved init resolvedBy([]);
+    testing.assertEqual($r.kind, forge.ABSENT);
+    testing.assertEqual($r.status, 404);
+    testing.assertEqual($r.step, forge.TAG_UNRESOLVED);
+    def failed as Resolved init resolvedBy([
+        ["/git/ref/tags/v1.0.0", "500", '{"message":"Server Error"}']
+    ]);
+    testing.assertEqual($failed.kind, "forge");
+    testing.assertEqual($failed.step, forge.TAG_UNRESOLVED);
+}
+
+func testATagObjectThatFailsIsNotTheUnresolvedTag() {
+    # the tag resolved; its object failing is another step
+    def r as Resolved init resolvedBy([["/git/ref/tags/v1.0.0", "200", object(TAG_A, "tag")]]);
+    testing.assertEqual($r.kind, "forge");
+    testing.assertEqual($r.step, "");
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The forge interface (specification 12.3): repository contents and push
@@ -137,7 +137,7 @@ export def struct Account {
  * No account.
  * @return {Account} an account with an empty id
  */
-export func noAccount() {
+export func noAccount() as Account {
     return Account{id: "", login: ""};
 }
 
@@ -148,7 +148,7 @@ export func noAccount() {
  * @param loginField {string} the member holding the username
  * @return {Account} the account, or `noAccount()` when a field is missing
  */
-export func accountFrom(doc as json.Value, loginField as string) {
+export func accountFrom(doc as json.Value, loginField as string) as Account {
     if (not (json.typeOf($doc, "") == "map") or not json.has($doc, "/id") or
         not json.has($doc, "/" + $loginField)) {
         return noAccount();
@@ -168,7 +168,10 @@ export func accountFrom(doc as json.Value, loginField as string) {
  * @param username {string} the username wanted, or "" for the first entry
  * @return {Account} the account, or `noAccount()`
  */
-export func accountFromList(doc as json.Value, loginField as string, username as string) {
+export func accountFromList(
+    doc as json.Value,
+    loginField as string,
+    username as string) as Account {
     if (not (json.typeOf($doc, "") == "list")) {
         return noAccount();
     }
@@ -190,7 +193,7 @@ export func accountFromList(doc as json.Value, loginField as string, username as
  * @param found {Account} what `Forge.account` answered for it
  * @return {Account} the agreed account, or `noAccount()`
  */
-export func agreedAccount(asserted as string, found as Account) {
+export func agreedAccount(asserted as string, found as Account) as Account {
     if ($found.id == "" or $asserted == "" or
         not (strings.lower($found.login) == strings.lower($asserted))) {
         return noAccount();
@@ -204,12 +207,30 @@ export func agreedAccount(asserted as string, found as Account) {
  * @param id {string} the candidate
  * @return {bool} true for 1 to 18 digits
  */
-export func isAccountId(id as string) {
+export func isAccountId(id as string) as bool {
     if (len($id) == 0 or len($id) > 18) {
         return false;
     }
     for (def ch in strings.chars($id)) {
         if ($ch < "0" or $ch > "9") {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Whether `id` is a full git object id: 40 (SHA-1) or 64 (SHA-256) lowercase
+ * hex digits, so it is safe in a request path. Pure.
+ * @param id {string} the candidate
+ * @return {bool} true for a full object id
+ */
+export func isObjectId(id as string) as bool {
+    if (not (len($id) == 40 or len($id) == 64)) {
+        return false;
+    }
+    for (def ch in strings.chars($id)) {
+        if (not (($ch >= "0" and $ch <= "9") or ($ch >= "a" and $ch <= "f"))) {
             return false;
         }
     }
@@ -230,7 +251,7 @@ export def const ABSENT as string init "absent";
  * @param status {int} the HTTP status the forge answered with
  * @return {string} the error kind
  */
-export func kindOf(status as int) {
+export func kindOf(status as int) as string {
     if ($status == 404) {
         return ABSENT;
     }
@@ -250,6 +271,9 @@ export func kindOf(status as int) {
  *     (the registry's own `Config.apiToken`), `CALLER_CRED` (the publisher's,
  *     in a permission check), or "" (none)
  * @field said {string} the forge's own error message (`saidBy`), "" when none
+ * @field step {string} which step of a read failed, for a caller that words
+ *     its answer by it: `TAG_UNRESOLVED` for the lookup of the tag itself, ""
+ *     for any other; never read from `message`
  */
 export def struct ForgeError {
     kind as string,
@@ -257,8 +281,17 @@ export def struct ForgeError {
     status as int,
     retryAfter as int,
     credential as string,
-    said as string
+    said as string,
+    step as string
 };
+
+/**
+ * `ForgeError.step` when the forge did not resolve the tag itself (the first
+ * request of `resolveTag`): with kind `ABSENT`, a tag that is not on the forge,
+ * which a publish words as "push it there first". A tag object that fails to
+ * dereference after the tag resolved is not this step.
+ */
+export def const TAG_UNRESOLVED as string init "tag-unresolved";
 
 /** `ForgeError.credential` when the request carried the registry's own token. */
 export def const REGISTRY_CRED as string init "registry";
@@ -273,7 +306,7 @@ export def const CALLER_CRED as string init "caller";
  * @param callerToken {string} the caller's token, or ""
  * @return {string} `CALLER_CRED`, `REGISTRY_CRED`, or ""
  */
-export func credentialOf(cfg as Config, callerToken as string) {
+export func credentialOf(cfg as Config, callerToken as string) as string {
     if (not ($callerToken == "")) {
         return CALLER_CRED;
     }
@@ -292,7 +325,7 @@ export func credentialOf(cfg as Config, callerToken as string) {
  * @param secret {string} the token the request carried, or ""
  * @return {string} the message, or ""
  */
-export func saidBy(body as string, secret as string) {
+export func saidBy(body as string, secret as string) as string {
     def said as string init outbound.messageOf($body);
     if (not (strings.trim($secret) == "") and strings.contains($said, strings.trim($secret))) {
         return "";
@@ -328,14 +361,15 @@ export func answered(
     credential as string,
     secret as string,
     message as string,
-    now as int) {
+    now as int) as ForgeError {
     return ForgeError{
         kind: kindOf($status),
         message: $message,
         status: $status,
         retryAfter: rateLimitWait($status, $headers, $now),
         credential: $credential,
-        said: saidBy($body, $secret)
+        said: saidBy($body, $secret),
+        step: ""
     };
 }
 
@@ -347,7 +381,7 @@ export func answered(
  * @param e {ForgeError} the error
  * @return {bool} true when the registry's credential was refused
  */
-export func credentialRefused(e as ForgeError) {
+export func credentialRefused(e as ForgeError) as bool {
     return ($e.status == 401 or $e.status == 403) and $e.retryAfter == 0 and
         $e.credential == REGISTRY_CRED;
 }
@@ -364,7 +398,7 @@ export func failure(
     status as int,
     headers as map of string to string,
     message as string,
-    now as int) {
+    now as int) as ForgeError {
     return answered($status, $headers, "", "", "", $message, $now);
 }
 
@@ -373,14 +407,45 @@ export func failure(
  * @param message {string} why
  * @return {ForgeError} kind "forge", status 0
  */
-export func complaint(message as string) {
+export func complaint(message as string) as ForgeError {
     return ForgeError{
         kind: "forge",
         message: $message,
         status: 0,
         retryAfter: 0,
         credential: "",
-        said: ""
+        said: "",
+        step: ""
+    };
+}
+
+/**
+ * The error kind a tag resolution throws for a tag that does not end at a
+ * commit: one at a tree or a blob, or a chain of tag objects deeper than
+ * `MAX_TAG_DEPTH`. The publisher's to fix (400), like `ABSENT`; never recorded
+ * as a pin.
+ */
+export def const NOT_COMMIT as string init "notcommit";
+
+/** How many tag objects a tag may pass through before its commit. */
+export def const MAX_TAG_DEPTH as int init 4;
+
+/**
+ * The error for a tag that does not end at a commit (`NOT_COMMIT`). Pure.
+ * @param tag {string} the tag
+ * @param what {string} what it ends at instead
+ * @return {ForgeError} kind `NOT_COMMIT`, status 0
+ */
+export func notCommit(tag as string, what as string) as ForgeError {
+    return ForgeError{
+        kind: NOT_COMMIT,
+        message: "the tag " + $tag + " does not point at a commit (" + $what + "); " +
+            "tag a commit and publish that",
+        status: 0,
+        retryAfter: 0,
+        credential: "",
+        said: "",
+        step: ""
     };
 }
 
@@ -404,7 +469,7 @@ def const MAX_WAIT as int init 3600;
  * @param now {int} the current time (Unix seconds)
  * @return {int} the wait in seconds, or 0
  */
-export func rateLimitWait(status as int, headers as map of string to string, now as int) {
+export func rateLimitWait(status as int, headers as map of string to string, now as int) as int {
     if (not ($status == 403 or $status == 429)) {
         return 0;
     }
@@ -472,7 +537,7 @@ func secondsIn(headers as map of string to string, name as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {bool} true when the ref exists, false when it provably does not
  */
-export func refPresence(status as int, headers as map of string to string, now as int) {
+export func refPresence(status as int, headers as map of string to string, now as int) as bool {
     if ($status == 200) {
         return true;
     }
@@ -492,7 +557,7 @@ export func refPresence(status as int, headers as map of string to string, now a
  * @param reason {string} why the check could not be made
  * @return {Permission} an unknown permission
  */
-export func unknown(reason as string) {
+export func unknown(reason as string) as Permission {
     return Permission{known: false, push: false, reason: $reason};
 }
 
@@ -501,7 +566,7 @@ export func unknown(reason as string) {
  * @param reason {string} why access was granted
  * @return {Permission} a granting permission
  */
-export func granted(reason as string) {
+export func granted(reason as string) as Permission {
     return Permission{known: true, push: true, reason: $reason};
 }
 
@@ -510,7 +575,7 @@ export func granted(reason as string) {
  * @param reason {string} why access was refused
  * @return {Permission} a refusing permission
  */
-export func refused(reason as string) {
+export func refused(reason as string) as Permission {
     return Permission{known: true, push: false, reason: $reason};
 }
 
@@ -521,7 +586,7 @@ export func refused(reason as string) {
  * @param url {string} the repository URL
  * @return {string} the hostname, or ""
  */
-export func hostOf(url as string) {
+export func hostOf(url as string) as string {
     def rest as string init strings.trim($url);
     def scheme as int init strings.indexOf($rest, "://");
     if ($scheme < 0) {
@@ -552,7 +617,7 @@ export func hostOf(url as string) {
  * @param url {string} the repository URL
  * @return {string} the repository path, or ""
  */
-export func pathOf(url as string) {
+export func pathOf(url as string) as string {
     def rest as string init strings.trim($url);
     def scheme as int init strings.indexOf($rest, "://");
     if ($scheme < 0) {
@@ -575,6 +640,12 @@ export func pathOf(url as string) {
 }
 
 /**
+ * The longest repository URL or tag a publish request may name, in characters.
+ * Checked before either is parsed, logged, or sent to a forge.
+ */
+export def const MAX_REQUEST_FIELD as int init 256;
+
+/**
  * Why a repository URL cannot be published from, or "" when it can. Pure.
  *
  * Adapters build API calls from the configured base URL and `pathOf(url)` only,
@@ -582,14 +653,25 @@ export func pathOf(url as string) {
  * do not read would let the two disagree, so userinfo, query, fragment and
  * misleading path segments (`..`, an encoded `/`) are refused before any request,
  * and so is an authority `uri.parse` rejects (a port that is not 0-65535, an
- * unclosed `[`). The host is judged by `Forge.handles`.
+ * unclosed `[`). The host is judged by `Forge.handles`. A URL longer than
+ * `MAX_REQUEST_FIELD` is refused first, without being parsed or quoted, and
+ * one with leading or trailing whitespace is refused rather than trimmed.
  * @param url {string} the repository URL from the request
  * @return {string} the complaint, or ""
  */
-export func repositoryProblem(url as string) {
+export func repositoryProblem(url as string) as string {
+    if (len($url) > MAX_REQUEST_FIELD) {
+        return "the repository URL is longer than " + convert.toString(MAX_REQUEST_FIELD) +
+            " characters";
+    }
     def raw as string init strings.trim($url);
     if ($raw == "") {
         return "missing `repository`";
+    }
+    # Validated and recorded as sent, so padding is refused, never trimmed: the
+    # record would otherwise keep a URL other than the one checked.
+    if (not ($raw == $url)) {
+        return "the repository URL starts or ends with whitespace; remove it";
     }
     if (malformedAuthority($raw)) {
         return MALFORMED_AUTHORITY;
@@ -625,7 +707,7 @@ export func repositoryProblem(url as string) {
  * @param baseUrl {string} the forge's configured base URL ("" for the hosted one)
  * @return {string} the complaint, or "" when the URL is acceptable
  */
-export func originProblem(url as string, baseUrl as string) {
+export func originProblem(url as string, baseUrl as string) as string {
     if (malformedAuthority(strings.trim($url))) {
         return MALFORMED_AUTHORITY;
     }
@@ -661,7 +743,7 @@ def const MALFORMED_AUTHORITY as string init "the repository URL has a malformed
  * @param raw {string} the URL, already trimmed
  * @return {bool} true when the authority is malformed
  */
-export func malformedAuthority(raw as string) {
+export func malformedAuthority(raw as string) as bool {
     def u as uri.Uri;
     try {
         $u = uri.parse($raw);
@@ -707,7 +789,7 @@ export func malformedAuthority(raw as string) {
  * @param seg {string} the candidate segment
  * @return {bool} true when it can be placed in a path as it is
  */
-export func isPathSegment(seg as string) {
+export func isPathSegment(seg as string) as bool {
     if ($seg == "" or $seg == "." or $seg == "..") {
         return false;
     }
@@ -730,7 +812,7 @@ export func isPathSegment(seg as string) {
  * @param kind {string} the type an ordinary file carries on this forge
  * @return {bool} true when the path is a file
  */
-export func isFile(doc as json.Value, kind as string) {
+export func isFile(doc as json.Value, kind as string) as bool {
     if (not (json.typeOf($doc, "") == "map") or not json.has($doc, "/type")) {
         return false;
     }
@@ -743,7 +825,7 @@ export func isFile(doc as json.Value, kind as string) {
  * @param s {string} the raw segment
  * @return {string} the encoded segment
  */
-export func encodeSegment(s as string) {
+export func encodeSegment(s as string) as string {
     return encoding.toText("uri-percent", encoding.encode("utf-8", $s));
 }
 
@@ -753,7 +835,7 @@ export func encodeSegment(s as string) {
  * @param s {string} the raw name
  * @return {string} the encoded name, slashes kept
  */
-export func encodeSegments(s as string) {
+export func encodeSegments(s as string) as string {
     def parts as list of string init [];
     for (def part in strings.split($s, "/")) {
         $parts[] = encodeSegment($part);
@@ -770,7 +852,8 @@ export func encodeSegments(s as string) {
  * or cut off on the way to a forge, so they are refused too, as is anything
  * outside printable ASCII and the URL delimiters a forge might read. An inner
  * `/` is allowed. Adapters percent-encode the tag as well; this grammar is the
- * first guard, not the only one.
+ * first guard, not the only one. A tag longer than `MAX_REQUEST_FIELD` is
+ * refused first, without being quoted.
  * @param tag {string} the tag named in the request
  * @return {string} the complaint, or ""
  */
@@ -778,7 +861,10 @@ export func encodeSegments(s as string) {
 # delimiters (`;&=,` and the sub-delims) a forge could read as structure.
 def const TAG_REFUSED as string init "~^:?*[\\%#;&=,'\"<>|\{\}`";
 
-export func tagProblem(tag as string) {
+export func tagProblem(tag as string) as string {
+    if (len($tag) > MAX_REQUEST_FIELD) {
+        return "the tag is longer than " + convert.toString(MAX_REQUEST_FIELD) + " characters";
+    }
     if (strings.trim($tag) == "") {
         return "missing `tag`";
     }
@@ -807,7 +893,7 @@ export func tagProblem(tag as string) {
  * @param role {string} the role, such as `write` or `read`
  * @return {Permission} granted, refused, or unknown
  */
-export func permissionFromRole(role as string) {
+export func permissionFromRole(role as string) as Permission {
     def r as string init strings.lower(strings.trim($role));
     if ($r == "owner" or $r == "admin" or $r == "maintain" or $r == "write") {
         return granted("the forge account has the " + $r + " role");
@@ -826,7 +912,7 @@ export func permissionFromRole(role as string) {
  * @param doc {json.Value} the decoded response
  * @return {Permission} granted, refused, or unknown
  */
-export func collaboratorPermissionFrom(doc as json.Value) {
+export func collaboratorPermissionFrom(doc as json.Value) as Permission {
     if (not json.has($doc, "/permission")) {
         return unknown("the forge returned no permission for this account");
     }
@@ -840,7 +926,7 @@ export func collaboratorPermissionFrom(doc as json.Value) {
  * @param username {string} the account to ask about
  * @return {string} the reason, or ""
  */
-export func askProblem(cfg as Config, username as string) {
+export func askProblem(cfg as Config, username as string) as string {
     if (strings.trim($cfg.apiToken) == "") {
         return "the registry holds no forge token to ask with";
     }
