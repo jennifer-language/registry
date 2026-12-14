@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `derived` claim policy: a subject may claim only the scope matching its
@@ -74,6 +74,6 @@ func seenList(subject as identity.Subject) {
  * The derive-from-username policy.
  * @return {policy.Policy} a policy allowing only a self-named or organisation scope
  */
-export func policy() {
+export func policy() as policy.Policy {
     return policy.Policy{name: "derived", mayClaim: matchesLogin};
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -52,7 +52,7 @@ export def struct Trace {
  * A trace that records nothing, for the boot-time configuration and tests.
  * @return {Trace} a disabled trace
  */
-export func none() {
+export func none() as Trace {
     return Trace{requestId: "", sink: audit.silent(), counter: kv.open(), on: false};
 }
 
@@ -63,7 +63,7 @@ export func none() {
  * @param counter {kv.Store} the process-wide counter store
  * @return {Trace} an enabled trace
  */
-export func traced(sink as audit.Sink, requestId as string, counter as kv.Store) {
+export func traced(sink as audit.Sink, requestId as string, counter as kv.Store) as Trace {
     return Trace{requestId: $requestId, sink: $sink, counter: $counter, on: true};
 }
 
@@ -72,7 +72,7 @@ export func traced(sink as audit.Sink, requestId as string, counter as kv.Store)
  * @param t {Trace} the request's trace
  * @return {int} the count, 0 when there were none or the trace is off
  */
-export func calls(t as Trace) {
+export func calls(t as Trace) as int {
     if (not $t.on or not kv.has($t.counter, counterKey($t.requestId))) {
         return 0;
     }
@@ -83,7 +83,7 @@ export func calls(t as Trace) {
  * Forget a request's count, once its summary is written.
  * @param t {Trace} the request's trace
  */
-export func forget(t as Trace) {
+export func forget(t as Trace) as null {
     if ($t.on) {
         kv.delete($t.counter, counterKey($t.requestId));
     }
@@ -125,7 +125,7 @@ export func request(
     headers as map of string to string,
     body as string,
     timeoutMs as int,
-    maxBytes as int) {
+    maxBytes as int) as http.Response {
     def started as int init time.unixMilliseconds(time.now());
     def res as http.Response;
     try {
@@ -177,7 +177,7 @@ func elapsed(started as int) {
  * @param url {string} the absolute URL
  * @return {string} the path, "/" when there is none
  */
-export func pathOf(url as string) {
+export func pathOf(url as string) as string {
     def rest as string init $url;
     def scheme as int init strings.indexOf($rest, "://");
     if ($scheme >= 0) {
@@ -229,7 +229,7 @@ export func callAnswered(
     status as int,
     ms as int,
     headers as map of string to string,
-    body as string) {
+    body as string) as audit.Event {
     def failed as bool init not (($status >= 200 and $status < 400) or $status == 404);
     def f as map of string to string init baseFields($service, $method, $path, $status, $ms);
     for (def name in KEPT_HEADERS) {
@@ -264,7 +264,7 @@ export func callFailed(
     path as string,
     ms as int,
     kind as string,
-    detail as map of string to string) {
+    detail as map of string to string) as audit.Event {
     def f as map of string to string init baseFields($service, $method, $path, 0, $ms);
     $f["kind"] = $kind;
     for (def k in ["reason", "sent", "replied"]) {
@@ -292,7 +292,7 @@ func baseFields(service as string, method as string, path as string, status as i
  * @param body {string} the response body
  * @return {string} the message, or ""
  */
-export func messageOf(body as string) {
+export func messageOf(body as string) as string {
     def doc as json.Value;
     try {
         $doc = json.decode($body);

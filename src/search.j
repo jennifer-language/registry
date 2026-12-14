@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Deck search over the registry store: a case-insensitive substring scan of
@@ -16,7 +16,7 @@
  * once with `json.list`.
  *
  * Three derived values are built from the index once per version of the file
- * as well, so the pages that used to scan it per request do a lookup instead:
+ * as well, so the pages do a lookup instead of a scan per request:
  * `lowered` (the search text of every entry, folded to lower case), `tagMap`
  * (tag to positions) and `scopeMap` (scope to positions). Measured at 5,000
  * decks: a scan took 13 to 44 ms, a lookup under a millisecond.
@@ -113,7 +113,7 @@ func entryFor(db as flatdb.DB, name as string) {
  * @param db {flatdb.DB} the registry to read
  * @return {json.Value} a list of deck entries, alphabetical by deck name
  */
-export func index(db as flatdb.DB) {
+export func index(db as flatdb.DB) as json.Value {
     def parts as list of json.Value init [];
     for (def name in listingOrder(store.listDecks($db))) {
         $parts[] = entryFor($db, $name);
@@ -129,7 +129,7 @@ export func index(db as flatdb.DB) {
  * @param names {list of string} folded deck names
  * @return {list of string} the same names in listing order
  */
-export func listingOrder(names as list of string) {
+export func listingOrder(names as list of string) as list of string {
     # A tab sorts below every character a deck name or scope may hold, so the
     # deck part decides first and the full name breaks any tie.
     def byKey as map of string to string init {};
@@ -150,7 +150,7 @@ export func listingOrder(names as list of string) {
  * @param query {string} the search query
  * @return {bool} true when the name matches
  */
-export func matchesName(name as string, query as string) {
+export func matchesName(name as string, query as string) as bool {
     if (strings.trim($query) == "") {
         return true;
     }
@@ -164,7 +164,7 @@ export func matchesName(name as string, query as string) {
  * @param query {string} the search query
  * @return {bool} true when the description matches
  */
-export func matchesDescription(description as string, query as string) {
+export func matchesDescription(description as string, query as string) as bool {
     def q as string init strings.trim($query);
     if ($q == "" or $description == "") {
         return false;
@@ -194,7 +194,7 @@ def const SEP as string init "\n";
  * @param index {json.Value} an index from `index`
  * @return {json.Value} a list of strings, one per entry
  */
-export func lowered(index as json.Value) {
+export func lowered(index as json.Value) as json.Value {
     def parts as list of string init [];
     for (def i in 0..json.length($index, "")) {
         def entry as json.Value init json.get($index, at($i));
@@ -212,7 +212,7 @@ export func lowered(index as json.Value) {
  * @param query {string} the search query
  * @return {list of int} positions in the index, best first
  */
-export func selectIn(lowered as json.Value, query as string) {
+export func selectIn(lowered as json.Value, query as string) as list of int {
     def total as int init json.length($lowered, "");
     def q as string init strings.lower(strings.trim($query));
     if ($q == "") {
@@ -247,7 +247,7 @@ export func selectIn(lowered as json.Value, query as string) {
  * @param index {json.Value} an index from `index`
  * @return {json.Value} an object of tag to list of positions
  */
-export func tagMap(index as json.Value) {
+export func tagMap(index as json.Value) as json.Value {
     def groups as map of string to list of int init {};
     for (def i in 0..json.length($index, "")) {
         for (def tag in keywordsAt($index, $i)) {
@@ -267,7 +267,7 @@ export func tagMap(index as json.Value) {
  * @param index {json.Value} an index from `index`
  * @return {json.Value} an object of scope to list of positions
  */
-export func scopeMap(index as json.Value) {
+export func scopeMap(index as json.Value) as json.Value {
     def groups as map of string to list of int init {};
     for (def i in 0..json.length($index, "")) {
         def name as string init json.asString($index, at($i) + "/name");
@@ -300,7 +300,7 @@ func groupsJson(groups as map of string to list of int) {
  * @param key {string} the tag, or the scope without its "@"
  * @return {list of int} positions in the index
  */
-export func positionsIn(groups as json.Value, key as string) {
+export func positionsIn(groups as json.Value, key as string) as list of int {
     def out as list of int init [];
     def ptr as string init "/" + ptrEscape($key);
     if (not json.has($groups, $ptr)) {
@@ -317,7 +317,7 @@ export func positionsIn(groups as json.Value, key as string) {
  * @param groups {json.Value} from `tagMap` or `scopeMap`
  * @return {map of string to int} key to count
  */
-export func countsIn(groups as json.Value) {
+export func countsIn(groups as json.Value) as map of string to int {
     def out as map of string to int init {};
     for (def key in json.keys($groups, "")) {
         $out[$key] = json.length($groups, "/" + ptrEscape($key));
@@ -333,7 +333,7 @@ export func countsIn(groups as json.Value) {
  * @param query {string} the search query ("" for everything)
  * @return {list of int} positions in the index, best first
  */
-export func select(index as json.Value, query as string) {
+export func select(index as json.Value, query as string) as list of int {
     # The scan the server replaces with `selectIn` over a shared `lowered`.
     def total as int init json.length($index, "");
     if (strings.trim($query) == "") {
@@ -362,7 +362,7 @@ export func select(index as json.Value, query as string) {
  * @param i {int} the entry's position
  * @return {bool} true for an active deck
  */
-export func isActive(index as json.Value, i as int) {
+export func isActive(index as json.Value, i as int) as bool {
     if (json.has($index, at($i) + "/movedTo")) {
         return false;
     }
@@ -375,7 +375,7 @@ export func isActive(index as json.Value, i as int) {
  * @param positions {list of int} a selection from it
  * @return {list of int} the positions of the active decks
  */
-export func active(index as json.Value, positions as list of int) {
+export func active(index as json.Value, positions as list of int) as list of int {
     def out as list of int init [];
     for (def i in $positions) {
         if (isActive($index, $i)) {
@@ -391,7 +391,7 @@ export func active(index as json.Value, positions as list of int) {
  * @param positions {list of int} a selection from it
  * @return {json.Value} the entries
  */
-export func entries(index as json.Value, positions as list of int) {
+export func entries(index as json.Value, positions as list of int) as json.Value {
     def parts as list of json.Value init [];
     for (def i in $positions) {
         $parts[] = json.get($index, at($i));
@@ -408,7 +408,11 @@ export func entries(index as json.Value, positions as list of int) {
  * @param count {int} how many at most
  * @return {list of Hit} the entries as Hits
  */
-export func hits(index as json.Value, positions as list of int, from as int, count as int) {
+export func hits(
+    index as json.Value,
+    positions as list of int,
+    from as int,
+    count as int) as list of Hit {
     def out as list of Hit init [];
     def i as int init $from;
     if ($i < 0) {
@@ -439,7 +443,7 @@ export func hits(index as json.Value, positions as list of int, from as int, cou
  * @param i {int} the entry's position
  * @return {list of string} its keywords, possibly none
  */
-export func keywordsAt(index as json.Value, i as int) {
+export func keywordsAt(index as json.Value, i as int) as list of string {
     def out as list of string init [];
     def ptr as string init at($i) + "/keywords";
     for (def k in 0..json.length($index, $ptr)) {
@@ -454,7 +458,7 @@ export func keywordsAt(index as json.Value, i as int) {
  * @param tag {string} the keyword, already folded
  * @return {list of int} positions in the index
  */
-export func tagged(index as json.Value, tag as string) {
+export func tagged(index as json.Value, tag as string) as list of int {
     def out as list of int init [];
     for (def i in 0..json.length($index, "")) {
         if (lists.contains(keywordsAt($index, $i), $tag)) {
@@ -470,7 +474,7 @@ export func tagged(index as json.Value, tag as string) {
  * @param scope {string} the scope, folded and without its "@"
  * @return {list of int} positions in the index
  */
-export func under(index as json.Value, scope as string) {
+export func under(index as json.Value, scope as string) as list of int {
     def prefix as string init "@" + $scope + "/";
     def out as list of int init [];
     for (def i in 0..json.length($index, "")) {
@@ -489,7 +493,7 @@ export func under(index as json.Value, scope as string) {
  * @param query {string} the search query ("" for everything)
  * @return {list of Hit} the matching decks, best first
  */
-export func find(db as flatdb.DB, query as string) {
+export func find(db as flatdb.DB, query as string) as list of Hit {
     def all as json.Value init index($db);
     def found as list of int init select($all, $query);
     return hits($all, $found, 0, len($found));

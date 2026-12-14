@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Per-deck lookup counts, as pure functions over a JSON record.
@@ -79,7 +79,7 @@ export def struct Counts {
  * @param unix {int} the moment, Unix seconds
  * @return {string} the bucket key
  */
-export func hourKey(unix as int) {
+export func hourKey(unix as int) as string {
     return time.format(time.fromUnix($unix), "%Y-%m-%dT%H");
 }
 
@@ -88,7 +88,7 @@ export func hourKey(unix as int) {
  * @param unix {int} the moment, Unix seconds
  * @return {string} the bucket key
  */
-export func dayKey(unix as int) {
+export func dayKey(unix as int) as string {
     return time.format(time.fromUnix($unix), "%Y-%m-%d");
 }
 
@@ -97,7 +97,7 @@ export func dayKey(unix as int) {
  * @param unix {int} the moment, Unix seconds
  * @return {string} the bucket key
  */
-export func monthKey(unix as int) {
+export func monthKey(unix as int) as string {
     return time.format(time.fromUnix($unix), "%Y-%m");
 }
 
@@ -107,7 +107,7 @@ export func monthKey(unix as int) {
  * @param hour {string} an hour key from `hourKey`
  * @return {string} the day key containing it, or "" if the key is malformed
  */
-export func dayOfHour(hour as string) {
+export func dayOfHour(hour as string) as string {
     if (len($hour) < 13) {
         return "";
     }
@@ -119,7 +119,7 @@ export func dayOfHour(hour as string) {
  * @param hour {string} an hour key from `hourKey`
  * @return {string} the month key containing it, or "" if the key is malformed
  */
-export func monthOfHour(hour as string) {
+export func monthOfHour(hour as string) as string {
     if (len($hour) < 13) {
         return "";
     }
@@ -162,7 +162,7 @@ func bump(rec as json.Value, at as string, n as int) {
  * @param n {int} how many lookups; a value below 1 is a no-op
  * @return {json.Value} the updated record
  */
-export func applyHit(rec as json.Value, hour as string, n as int) {
+export func applyHit(rec as json.Value, hour as string, n as int) as json.Value {
     if ($n < 1 or dayOfHour($hour) == "") {
         return $rec;
     }
@@ -192,7 +192,7 @@ func sumOver(rec as json.Value, at as string, wanted as list of string) {
  * @param n {int} how many days
  * @return {list of string} the keys
  */
-export func recentDays(unix as int, n as int) {
+export func recentDays(unix as int, n as int) as list of string {
     def out as list of string init [];
     def i as int init 0;
     while ($i < $n) {
@@ -210,7 +210,7 @@ export func recentDays(unix as int, n as int) {
  * @param n {int} how many months
  * @return {list of string} the keys
  */
-export func recentMonths(unix as int, n as int) {
+export func recentMonths(unix as int, n as int) as list of string {
     def at as time.Time init time.fromUnix($unix);
     def year as int init convert.toInt(time.format($at, "%Y"));
     def month as int init convert.toInt(time.format($at, "%m"));
@@ -243,7 +243,7 @@ func twoDigitMonth(year as int, month as int) {
  * @param unix {int} the moment to summarise as of, Unix seconds
  * @return {Counts} the counts for display
  */
-export func summarise(rec as json.Value, unix as int) {
+export func summarise(rec as json.Value, unix as int) as Counts {
     def total as int init 0;
     if (json.has($rec, "/total")) {
         $total = json.asInt($rec, "/total");
@@ -264,7 +264,7 @@ export func summarise(rec as json.Value, unix as int) {
  * @param rec {json.Value} the record
  * @return {bool} true when nothing has ever been counted
  */
-export func isEmpty(rec as json.Value) {
+export func isEmpty(rec as json.Value) as bool {
     if (not json.has($rec, "/total")) {
         return true;
     }
@@ -292,7 +292,7 @@ func keptOnly(rec as json.Value, at as string, wanted as list of string) {
  * @param unix {int} the moment to prune as of, Unix seconds
  * @return {json.Value} the pruned record
  */
-export func prune(rec as json.Value, unix as int) {
+export func prune(rec as json.Value, unix as int) as json.Value {
     def hours as list of string init [];
     def i as int init 0;
     while ($i < KEEP_HOURS) {
@@ -315,6 +315,6 @@ export func prune(rec as json.Value, unix as int) {
  * @param unix {int} now, for pruning
  * @return {json.Value} the record to persist
  */
-export func record(rec as json.Value, hour as string, n as int, unix as int) {
+export func record(rec as json.Value, hour as string, n as int, unix as int) as json.Value {
     return prune(applyHit($rec, $hour, $n), $unix);
 }

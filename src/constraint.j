@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Version-constraint matching for deck dependencies. A manifest pins
@@ -120,7 +120,7 @@ func isNumber(s as string) {
  * @param v {string} the version
  * @return {bool} true when it can be ordered and matched safely
  */
-export func isUsableVersion(v as string) {
+export func isUsableVersion(v as string) as bool {
     return usable($v).ok;
 }
 
@@ -245,7 +245,7 @@ func partsArePartial(parts as list of string) {
  * @param constraint {string} the constraint expression
  * @return {bool} true when it is in the grammar
  */
-export func isValidConstraint(constraint as string) {
+export func isValidConstraint(constraint as string) as bool {
     def c as string init trimAscii($constraint);
     if ($c == "" or $c == "*" or $c == "any") {
         return true;
@@ -287,7 +287,7 @@ export def struct Range {
  * @param constraint {string} the constraint expression
  * @return {Range} the parsed constraint
  */
-export func parseRange(constraint as string) {
+export func parseRange(constraint as string) as Range {
     def zero as semver.Version init version(0, 0, 0);
     def out as Range init Range{
         valid: false,
@@ -343,7 +343,7 @@ export func parseRange(constraint as string) {
  * @param r {Range} the constraint, from `parseRange`
  * @return {bool} true when v satisfies r
  */
-export func matches(v as semver.Version, r as Range) {
+export func matches(v as semver.Version, r as Range) as bool {
     if (not $r.valid) {
         return false;
     }
@@ -392,7 +392,7 @@ export func matches(v as semver.Version, r as Range) {
  * @param constraints {list of string} the constraints, all of which must hold
  * @return {bool} true when every constraint is satisfied
  */
-export func satisfiesEvery(version as string, constraints as list of string) {
+export func satisfiesEvery(version as string, constraints as list of string) as bool {
     def u as Usable init usable($version);
     if (not $u.ok) {
         return false;
@@ -413,7 +413,7 @@ export func satisfiesEvery(version as string, constraints as list of string) {
  * @param constraints {list of string} the constraints, all of which must hold
  * @return {string} the highest version satisfying all of them, or ""
  */
-export func bestOf(versions as list of string, constraints as list of string) {
+export func bestOf(versions as list of string, constraints as list of string) as string {
     def ranges as list of Range init [];
     for (def c in $constraints) {
         $ranges[] = parseRange($c);
@@ -541,7 +541,7 @@ func rest(s as string, n as int) {
  * @param constraint {string} the constraint expression from the manifest
  * @return {bool} true when version satisfies constraint
  */
-export func satisfies(version as string, constraint as string) {
+export func satisfies(version as string, constraint as string) as bool {
     def r as Range init parseRange($constraint);
     if (not $r.valid) {
         return false;
@@ -565,7 +565,7 @@ export func satisfies(version as string, constraint as string) {
  * @param versions {list of string} the candidate versions
  * @return {string} the highest prerelease, or "" when there is none
  */
-export func newestPrerelease(versions as list of string) {
+export func newestPrerelease(versions as list of string) as string {
     def chosen as string init "";
     def have as bool init false;
     def bestVer as semver.Version;
@@ -589,7 +589,7 @@ export func newestPrerelease(versions as list of string) {
  * @param versions {list of string} the candidate versions
  * @return {string} the explanatory clause, or "" when a release exists
  */
-export func prereleaseHint(versions as list of string) {
+export func prereleaseHint(versions as list of string) as string {
     def newest as string init newestPrerelease($versions);
     if ($newest == "") {
         return "";
@@ -618,7 +618,7 @@ export func prereleaseHint(versions as list of string) {
  * @param versions {list of string} the candidate versions
  * @return {string} the highest usable version, or "" when there is none
  */
-export func highest(versions as list of string) {
+export func highest(versions as list of string) as string {
     def chosen as string init "";
     def have as bool init false;
     def bestVer as semver.Version;
@@ -647,6 +647,6 @@ export func highest(versions as list of string) {
  * @param constraint {string} the constraint expression
  * @return {string} the highest satisfying version, or "" if none match
  */
-export func best(versions as list of string, constraint as string) {
+export func best(versions as list of string, constraint as string) as string {
     return bestOf($versions, [$constraint]);
 }

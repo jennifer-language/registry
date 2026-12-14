@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for deckname.j. Run with:
 #
@@ -197,7 +197,7 @@ func testPathSegmentsAreNotNames() {
 }
 
 func testComZeroAndLptZeroAreReserved() {
-    # Windows reserves them too; the list used to stop at the digits one to nine
+    # Windows reserves them too, not only the digits one to nine
     testing.assertTrue(isReservedDevice("com0"));
     testing.assertTrue(isReservedDevice("lpt0"));
     testing.assertFalse(isValid("@acme/com0"));

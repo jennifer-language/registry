@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for resolver.j: the transitive dependency graph resolver.
 # Run with:
@@ -261,8 +261,8 @@ func testAYankedVersionIsStillSkippedForATransitiveNeed() {
 func testADroppedDeckStopsImposingRequirements() {
     # m@2 pulls in x, and x and y require each other; n then forces m below 2.
     # Once m@1 is chosen nothing reachable needs x or y, so their requirements
-    # must stop counting. They used to keep counting, and x and y swapped in and
-    # out of the choice for every remaining round.
+    # must stop counting. Counted anyway, x and y would swap in and out of the
+    # choice for every remaining round.
     def cat as catalog.Catalog init catalog.empty();
     $cat = plain($cat, "m", "1.0.0");
     $cat = put($cat, "m", "2.0.0", {"x": "*"});
@@ -362,7 +362,7 @@ func testAWildcardStillNeverPicksAPrerelease() {
 # --- deck names are case-insensitive -----------------------------------------
 
 func testAMixedCaseRootFindsTheFoldedDeck() {
-    # the registry answers `@acme/app`; the root used to stay missing for ever
+    # the registry answers `@acme/app`; the root must not stay missing for ever
     def cat as catalog.Catalog init catalog.empty();
     $cat = put($cat, "@acme/app", "1.0.0", {"@Acme/Lib": "^1.0.0"});
     $cat = plain($cat, "@acme/lib", "1.2.0");
@@ -388,8 +388,8 @@ func testAMixedCaseCatalogNameResolvesFolded() {
 # --- a repeated (name, version) ---------------------------------------------
 
 func testARepeatedVersionUsesTheFirstEntrysRequirements() {
-    # catalog.get takes the first; the round used to read the last one's
-    # requirements, so the graph and the locked set disagreed
+    # catalog.get takes the first; the round reading the last one's requirements
+    # would leave the graph and the locked set disagreeing
     def first as catalog.Candidate init catalog.candidate("a", "1.0.0");
     $first.requires = {"b": "*"};
     def second as catalog.Candidate init catalog.candidate("a", "1.0.0");
@@ -463,7 +463,7 @@ func testAnOvertakenChoiceDoesNotFailTheGraph() {
 
 func testAnOvertakenChoiceSendsNobodyToFetch() {
     # x@2 names a deck nobody has; y rules x@2 out, so the caller must not be
-    # sent to fetch it (it used to come back in `missing`)
+    # sent to fetch it (it must not come back in `missing`)
     def cat as catalog.Catalog init catalog.empty();
     $cat = plain($cat, "@a/x", "1.0.0");
     $cat = put($cat, "@a/x", "2.0.0", {"@evil/ghost": "*"});
@@ -530,7 +530,7 @@ func testAConflictReachedThroughAReplacementStillFails() {
     testing.assertContains($g.error, "no version of c satisfies ^1.0.0, ^2.0.0");
 }
 
-# --- 2026-10-26 audit: G9 ----------------------------------------------------
+# --- yanked versions, invalid names, build metadata ---------------------------
 
 # A yanked version that alone would have fitted is named, rather than the
 # failure reading as if it had never been published.
@@ -565,7 +565,7 @@ func testBuildMetadataDoesNotDependOnOrder() {
 }
 
 # The round bound grows with the catalog, so a graph needing more rounds than
-# the fixed bound still converges. A chain no longer needs a round per level
+# the fixed bound still converges. A chain does not need a round per level
 # (testADeepChainSettlesInOneRound resolves one 1,100 deep), but a cascade of
 # revisions can.
 func testTheRoundLimitGrowsWithTheCatalog() {
@@ -675,9 +675,9 @@ func testTheLockDoesNotDependOnInsertionOrder() {
 # Found by comparing against the resolver before early picks on random graphs.
 # d0 >=2 from the root is taken at 2.1.0, then d1 adds d0 <2 and nothing fits.
 # Picked early again the next round, under the root's constraint alone, d0
-# went stale every round, the round never settled, and the error said the
-# choices alternate. A deck already reached is no longer picked early, so the
-# precise failure is reported, as it was before.
+# would go stale every round, the round would never settle, and the error would
+# say the choices alternate. A deck already reached is not picked early, so the
+# precise failure is reported.
 func testADeckThatFitsNothingIsNotPickedEarlyAgain() {
     def cat as catalog.Catalog init catalog.empty();
     $cat = put($cat, "@g/d0", "1.1.0", {"@g/d1": "<3.0.0"});

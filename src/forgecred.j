@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * A caller's forge credential, sealed for storage.
@@ -50,7 +50,7 @@ func sealingKey(signingKey as bytes) {
  * @param credential {string} the credential, in the clear
  * @return {string} the sealed form, base64 text safe to store in JSON
  */
-export func seal(signingKey as bytes, credential as string) {
+export func seal(signingKey as bytes, credential as string) as string {
     # A fresh random nonce per record, stored in front of the box: one key
     # seals many records, and a nonce must never repeat under one key.
     def nonce as bytes init crypto.randBytes(NONCE_LEN);
@@ -72,7 +72,7 @@ export func seal(signingKey as bytes, credential as string) {
  * @throws {Error} when the text is not a sealed credential, was sealed under
  *     another key, or was altered
  */
-export func unseal(signingKey as bytes, sealed as string) {
+export func unseal(signingKey as bytes, sealed as string) as string {
     def raw as bytes init encoding.fromText("base64", $sealed);
     if (len($raw) < NONCE_LEN + TAG_LEN) {
         throw Error{kind: "runtime", message: "forgecred.unseal: not a sealed credential"};

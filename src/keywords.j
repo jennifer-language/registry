@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Deck keywords: the grammar, the cap, and the terms this registry refuses.
@@ -62,7 +62,7 @@ export def const MAX_LENGTH as int init 32;
  * `abuse` group only, where a near miss matters more than a false positive.
  * @return {list of string} every refused term, decoded
  */
-export func blocked() {
+export func blocked() as list of string {
     return lists.concat(lists.concat(abuse(), adult()), slur());
 }
 
@@ -81,7 +81,7 @@ func decodeAll(encoded as list of string) {
  * Terms relating to the sexual abuse of children. Never relax this list.
  * @return {list of string} the terms, decoded
  */
-export func abuse() {
+export func abuse() as list of string {
     return decodeAll([
         "Y3NhbQ==",
         "Y3NlbQ==",
@@ -107,7 +107,7 @@ export func abuse() {
  * Sexual content, refused as a category in the registry's navigation.
  * @return {list of string} the terms, decoded
  */
-export func adult() {
+export func adult() as list of string {
     return decodeAll([
         "cG9ybg==",
         "cG9ybm8=",
@@ -136,7 +136,7 @@ export func adult() {
  * and does not adjudicate language.
  * @return {list of string} the terms, decoded
  */
-export func slur() {
+export func slur() as list of string {
     return decodeAll(["bmF6aQ==", "aGl0bGVy", "d2hpdGVwb3dlcg==", "Z2Vub2NpZGU=", "bHluY2g="]);
 }
 
@@ -151,7 +151,7 @@ export func slur() {
  * refuse `cpp`, `cpu` and `cpanel`. It stays exact-match.
  * @return {list of string} the substrings, decoded
  */
-export func blockedSubstrings() {
+export func blockedSubstrings() as list of string {
     return decodeAll([
         "Y3NhbQ==",
         "Y2hpbGRwb3Ju",
@@ -171,7 +171,7 @@ export func blockedSubstrings() {
  * @param word {string} the plain term
  * @return {string} its base64 form, ready to paste into a group above
  */
-export func encode(word as string) {
+export func encode(word as string) as string {
     return encoding.toText("base64", encoding.encode("utf-8", $word));
 }
 
@@ -182,7 +182,7 @@ export func encode(word as string) {
  * @param word {string} the folded candidate
  * @return {bool} true when it matches the grammar
  */
-export func isWellFormed(word as string) {
+export func isWellFormed(word as string) as bool {
     if (len($word) < MIN_LENGTH or len($word) > MAX_LENGTH) {
         return false;
     }
@@ -216,7 +216,7 @@ func isAlnum(ch as string) {
  * @param word {string} the folded candidate
  * @return {bool} true when the registry will not index it
  */
-export func isBlocked(word as string) {
+export func isBlocked(word as string) as bool {
     if (lists.contains(blocked(), $word)) {
         return true;
     }
@@ -235,7 +235,7 @@ export func isBlocked(word as string) {
  * @param word {string} the raw keyword
  * @return {string} the folded form
  */
-export func fold(word as string) {
+export func fold(word as string) as string {
     def trimmed as string init strings.trim($word);
     # Only ASCII is lowered: `strings.lower` maps the Kelvin sign (U+212A) to `k`
     # and the dotted capital I to `i`, folding into another valid name. Left as
@@ -253,7 +253,7 @@ export func fold(word as string) {
  * @param raw {list of string} the keywords as written in deck.toml
  * @return {list of string} the accepted keywords, in the publisher's order
  */
-export func normalise(raw as list of string) {
+export func normalise(raw as list of string) as list of string {
     def out as list of string init [];
     for (def word in $raw) {
         if (len($out) >= LIMIT) {

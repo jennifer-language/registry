@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Deck-name grammar and decomposition. The registry (`../app-registry`) holds
@@ -43,19 +43,24 @@
  * def id as string init deckname.fold("@Netflix/Foo");                  # @netflix/foo
  */
 
+use lists;
+use regex;
 use strings;
-
-# The character classes. Lowercase only: a name is folded before it is checked.
-def const LOWER as string init "abcdefghijklmnopqrstuvwxyz";
-def const DIGITS as string init "0123456789";
-
-# Every character a name may be written with, before folding: the grammar's
-# classes, their uppercase forms (folding accepts those), and the `@` and `/`
-# of the scoped form. Checked before folding because folding is not ASCII-only.
-def const WRITTEN as string init "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-@/"; # lint-disable: L203
 
 # The longest a single half may be.
 def const MAX_IDENT as int init 64;
+
+# The grammar as anchored RE2 patterns, which `regex` compiles once and caches,
+# so a name is checked in a few library calls rather than a loop per character.
+# WRITTEN_RE: every character a name may be written with, before folding: the
+# grammar's classes, their uppercase forms (folding accepts those), and the `@`
+# and `/` of the scoped form; checked before folding because folding is not
+# ASCII-only. IDENT_RE and SCOPE_RE: the deck and scope halves, lowercase only,
+# as a name is folded before they are checked; their length is checked
+# separately, against MAX_IDENT.
+def const WRITTEN_RE as string init '^[a-zA-Z0-9@/-]*$';
+def const IDENT_RE as string init '^[a-z][a-z0-9]*$';
+def const SCOPE_RE as string init '^[a-z](-?[a-z0-9])*$';
 
 # Names Windows reserves for devices. `vendor/con/` cannot be created there, so
 # a half equal to one of these is refused whatever else it satisfies. `com0`
@@ -90,15 +95,6 @@ def const RESERVED_DEVICES as list of string init [
     "lpt9"
 ];
 
-# isLower / isLowerOrDigit test a single character's class.
-func isLower(ch as string) {
-    return strings.indexOf(LOWER, $ch) >= 0;
-}
-
-func isLowerOrDigit(ch as string) {
-    return isLower($ch) or strings.indexOf(DIGITS, $ch) >= 0;
-}
-
 /**
  * Fold a name to its canonical form: trimmed and lowercased. This is the
  * normalisation the specification requires on the way in, so `@Netflix/Foo` is
@@ -106,7 +102,7 @@ func isLowerOrDigit(ch as string) {
  * @param name {string} the name as written
  * @return {string} the folded name
  */
-export func fold(name as string) {
+export func fold(name as string) as string {
     return strings.lower(strings.trim($name));
 }
 
@@ -115,13 +111,8 @@ export func fold(name as string) {
  * @param s {string} the folded scope or deck half
  * @return {bool} true when the name cannot be a directory on Windows
  */
-export func isReservedDevice(s as string) {
-    for (def name in RESERVED_DEVICES) {
-        if ($name == $s) {
-            return true;
-        }
-    }
-    return false;
+export func isReservedDevice(s as string) as bool {
+    return lists.contains(RESERVED_DEVICES, $s);
 }
 
 /**
@@ -131,23 +122,14 @@ export func isReservedDevice(s as string) {
  * @param s {string} the candidate, already folded
  * @return {bool} true when s is a legal deck half
  */
-export func isIdent(s as string) {
+export func isIdent(s as string) as bool {
     if (len($s) == 0 or len($s) > MAX_IDENT) {
         return false;
     }
     if (isReservedDevice($s)) {
         return false;
     }
-    def chars as list of string init strings.chars($s);
-    if (not isLower($chars[0])) {
-        return false;
-    }
-    for (def i as int init 1; $i < len($chars); $i = $i + 1) {
-        if (not isLowerOrDigit($chars[$i])) {
-            return false;
-        }
-    }
-    return true;
+    return regex.matches(IDENT_RE, $s);
 }
 
 /**
@@ -160,33 +142,14 @@ export func isIdent(s as string) {
  * @param s {string} the candidate, already folded
  * @return {bool} true when s is a legal scope half
  */
-export func isScopeIdent(s as string) {
+export func isScopeIdent(s as string) as bool {
     if (len($s) == 0 or len($s) > MAX_IDENT) {
         return false;
     }
     if (isReservedDevice($s)) {
         return false;
     }
-    def chars as list of string init strings.chars($s);
-    def last as int init len($chars) - 1;
-    if (not isLower($chars[0])) {
-        return false;
-    }
-    if (not isLowerOrDigit($chars[$last])) {
-        return false;
-    }
-    for (def i as int init 1; $i < $last; $i = $i + 1) {
-        if (isLowerOrDigit($chars[$i])) {
-            continue;
-        }
-        if (not ($chars[$i] == "-")) {
-            return false;
-        }
-        if ($chars[$i - 1] == "-") {
-            return false;
-        }
-    }
-    return true;
+    return regex.matches(SCOPE_RE, $s);
 }
 
 /**
@@ -196,7 +159,7 @@ export func isScopeIdent(s as string) {
  * @param name {string} the deck name
  * @return {bool} true when the name looks scoped
  */
-export func isScoped(name as string) {
+export func isScoped(name as string) as bool {
     return strings.startsWith($name, "@") and strings.indexOf($name, "/") > 0;
 }
 
@@ -206,7 +169,7 @@ export func isScoped(name as string) {
  * @param name {string} the deck name
  * @return {string} the folded scope, or "" when the name is not scoped
  */
-export func scopeOf(name as string) {
+export func scopeOf(name as string) as string {
     def folded as string init fold($name);
     if (not isScoped($folded)) {
         return "";
@@ -221,7 +184,7 @@ export func scopeOf(name as string) {
  * @param name {string} the deck name
  * @return {string} the folded deck component
  */
-export func deckOf(name as string) {
+export func deckOf(name as string) as string {
     def folded as string init fold($name);
     if (not isScoped($folded)) {
         return $folded;
@@ -234,16 +197,7 @@ export func deckOf(name as string) {
 # `strings.trim` also strips Unicode whitespace (a no-break space, an
 # ideographic space), which would let a name carrying one pass the ASCII check.
 func trimAscii(s as string) {
-    def chars as list of string init strings.chars($s);
-    def lo as int init 0;
-    def hi as int init len($chars);
-    while ($lo < $hi and ($chars[$lo] == " " or $chars[$lo] == "\t")) {
-        $lo = $lo + 1;
-    }
-    while ($hi > $lo and ($chars[$hi - 1] == " " or $chars[$hi - 1] == "\t")) {
-        $hi = $hi - 1;
-    }
-    return strings.join($chars[$lo..$hi], "");
+    return regex.replace('^[ \t]+|[ \t]+$', $s, "");
 }
 
 /**
@@ -262,11 +216,9 @@ func trimAscii(s as string) {
  * @param name {string} the deck name
  * @return {bool} true when the name is well-formed
  */
-export func isValid(name as string) {
-    for (def ch in strings.chars(trimAscii($name))) {
-        if (strings.indexOf(WRITTEN, $ch) < 0) {
-            return false;
-        }
+export func isValid(name as string) as bool {
+    if (not regex.matches(WRITTEN_RE, trimAscii($name))) {
+        return false;
     }
     def folded as string init fold($name);
     if (isScoped($folded)) {
@@ -285,7 +237,7 @@ export func isValid(name as string) {
  * @param name {string} the deck name
  * @return {string} the vendor-relative subdirectory
  */
-export func vendorSubdir(name as string) {
+export func vendorSubdir(name as string) as string {
     if (isScoped(fold($name))) {
         return scopeOf($name) + "/" + deckOf($name);
     }
@@ -299,7 +251,7 @@ export func vendorSubdir(name as string) {
  * @param token {string} the raw name
  * @return {string} the pointer-escaped token
  */
-export func ptrEscape(token as string) {
+export func ptrEscape(token as string) as string {
     def out as string init strings.replace($token, "~", "~0");
     return strings.replace($out, "/", "~1");
 }
@@ -310,6 +262,6 @@ export func ptrEscape(token as string) {
  * @param name {string} the deck name
  * @return {string} the entrypoint filename, e.g. "routeros.j"
  */
-export func entryFile(name as string) {
+export func entryFile(name as string) as string {
     return deckOf($name) + ".j";
 }

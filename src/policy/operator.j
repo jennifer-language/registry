@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `operator` claim policy: nobody self-claims; every scope is granted by an
@@ -27,6 +27,6 @@ func refuse(subject as identity.Subject, scope as string, reserved as list of st
  * The operator-only policy.
  * @return {policy.Policy} a policy that refuses every self-claim
  */
-export func policy() {
+export func policy() as policy.Policy {
     return policy.Policy{name: "operator", mayClaim: refuse};
 }

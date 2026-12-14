@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The candidate catalog: the published deck versions a resolution may choose
@@ -89,7 +89,7 @@ export def struct Catalog {
  * Build an empty catalog.
  * @return {Catalog} a catalog with no candidates
  */
-export func empty() {
+export func empty() as Catalog {
     def none as list of Candidate init [];
     return Catalog{entries: $none};
 }
@@ -102,7 +102,7 @@ export func empty() {
  * @param version {string} the published version
  * @return {Candidate} the candidate
  */
-export func candidate(name as string, version as string) {
+export func candidate(name as string, version as string) as Candidate {
     def noReqs as map of string to string init {};
     def noEngines as map of string to string init {};
     def noCaps as list of string init [];
@@ -145,7 +145,7 @@ func entryKey(name as string, version as string) {
  * @param cand {Candidate} the candidate to add
  * @return {Catalog} a fresh catalog including cand
  */
-export func add(cat as Catalog, cand as Candidate) {
+export func add(cat as Catalog, cand as Candidate) as Catalog {
     def key as string init entryKey($cand.name, $cand.version);
     for (def e in $cat.entries) {
         if (entryKey($e.name, $e.version) == $key) {
@@ -166,7 +166,7 @@ export func add(cat as Catalog, cand as Candidate) {
  * @param candidates {list of Candidate} the candidates to add, in order
  * @return {Catalog} a fresh catalog including every new candidate
  */
-export func addAll(cat as Catalog, candidates as list of Candidate) {
+export func addAll(cat as Catalog, candidates as list of Candidate) as Catalog {
     def seen as map of string to bool init {};
     for (def e in $cat.entries) {
         $seen[entryKey($e.name, $e.version)] = true;
@@ -192,7 +192,7 @@ export func addAll(cat as Catalog, candidates as list of Candidate) {
  * @param name {string} the deck name
  * @return {bool} true when at least one version of the deck is present
  */
-export func hasDeck(cat as Catalog, name as string) {
+export func hasDeck(cat as Catalog, name as string) as bool {
     for (def e in $cat.entries) {
         if ($e.name == $name) {
             return true;
@@ -206,7 +206,7 @@ export func hasDeck(cat as Catalog, name as string) {
  * @param cat {Catalog} the catalog to read
  * @return {list of string} the deck names
  */
-export func names(cat as Catalog) {
+export func names(cat as Catalog) as list of string {
     def seen as map of string to bool init {};
     def out as list of string init [];
     for (def e in $cat.entries) {
@@ -225,7 +225,7 @@ export func names(cat as Catalog) {
  * @param name {string} the deck name
  * @return {list of string} the version strings
  */
-export func versions(cat as Catalog, name as string) {
+export func versions(cat as Catalog, name as string) as list of string {
     def out as list of string init [];
     for (def e in $cat.entries) {
         if ($e.name == $name) {
@@ -244,7 +244,7 @@ export func versions(cat as Catalog, name as string) {
  * @param name {string} the deck name
  * @return {list of string} the selectable versions, in catalog order
  */
-export func selectableVersions(cat as Catalog, name as string) {
+export func selectableVersions(cat as Catalog, name as string) as list of string {
     def out as list of string init [];
     for (def e in $cat.entries) {
         if ($e.name == $name and not $e.yanked) {
@@ -261,7 +261,7 @@ export func selectableVersions(cat as Catalog, name as string) {
  * @param version {string} the version string
  * @return {bool} true when that version is present
  */
-export func hasVersion(cat as Catalog, name as string, version as string) {
+export func hasVersion(cat as Catalog, name as string, version as string) as bool {
     for (def e in $cat.entries) {
         if ($e.name == $name and $e.version == $version) {
             return true;
@@ -280,7 +280,7 @@ export func hasVersion(cat as Catalog, name as string, version as string) {
  * @return {Candidate} the matching candidate
  * @throws {Error} when that deck version is not in the catalog
  */
-export func get(cat as Catalog, name as string, version as string) {
+export func get(cat as Catalog, name as string, version as string) as Candidate {
     for (def e in $cat.entries) {
         if ($e.name == $name and $e.version == $version) {
             return $e;
@@ -303,7 +303,7 @@ export func get(cat as Catalog, name as string, version as string) {
  * @param version {string} the version string
  * @return {map of string to string} the version's requirements
  */
-export func requires(cat as Catalog, name as string, version as string) {
+export func requires(cat as Catalog, name as string, version as string) as map of string to string {
     for (def e in $cat.entries) {
         if ($e.name == $name and $e.version == $version) {
             return $e.requires;

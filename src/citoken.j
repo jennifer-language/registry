@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * CI tokens: the non-interactive fallback (specification 8.10).
@@ -85,7 +85,7 @@ func no(reason as string) {
  * @param secret {string} the presented token
  * @return {bool} true when it carries the prefix and some body
  */
-export func looksLikeToken(secret as string) {
+export func looksLikeToken(secret as string) as bool {
     return strings.startsWith($secret, PREFIX) and len($secret) > len(PREFIX) + 8;
 }
 
@@ -95,7 +95,7 @@ export func looksLikeToken(secret as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {bool} true when it has expired
  */
-export func isExpired(t as Token, now as int) {
+export func isExpired(t as Token, now as int) as bool {
     if (strings.trim($t.expiresAt) == "") {
         return false;
     }
@@ -112,7 +112,7 @@ export func isExpired(t as Token, now as int) {
  * @param deck {string} the deck being written
  * @return {bool} true when the token covers it
  */
-export func covers(t as Token, deck as string) {
+export func covers(t as Token, deck as string) as bool {
     def target as string init deckname.fold($deck);
     if (not ($t.deck == "")) {
         return deckname.fold($t.deck) == $target;
@@ -133,7 +133,7 @@ export func covers(t as Token, deck as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {Verdict} allow, or refuse naming the cause
  */
-export func check(t as Token, deck as string, now as int) {
+export func check(t as Token, deck as string, now as int) as Verdict {
     if ($t.fingerprint == "") {
         return no("no such token");
     }
@@ -161,7 +161,7 @@ export func check(t as Token, deck as string, now as int) {
  * @param ttl {int} how long it lives, in seconds (0 = never)
  * @return {string} the expiry as text, or "" for never
  */
-export func expiryOf(now as int, ttl as int) {
+export func expiryOf(now as int, ttl as int) as string {
     if ($ttl <= 0) {
         return "";
     }

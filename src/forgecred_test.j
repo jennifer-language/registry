@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for forgecred.j. Run with:
 #
@@ -66,7 +66,7 @@ func unsealAlteredText() {
 
 func testAWrongKeyOrATamperedRecordIsRefused() {
     # must fail rather than hand the forge some other string as a credential
-    # kind "crypto" from Jennifer 0.28.0 on, "runtime" before
+    # kind "crypto"
     for (def kind in [unsealKind(0), unsealKind(1), unsealKind(2)]) {
         testing.assertTrue($kind == "crypto" or $kind == "runtime");
     }

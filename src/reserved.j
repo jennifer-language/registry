@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The scopes a deployment holds back from self-service claiming.
@@ -36,7 +36,7 @@ import "./deckname.j" as deckname;
  * authority; a deck under one would inherit trust nobody granted.
  * @return {list of string} the reserved names
  */
-export func authority() {
+export func authority() as list of string {
     return [
         "official",
         "admin",
@@ -69,7 +69,7 @@ export func authority() {
  * or subdomain.
  * @return {list of string} the reserved names
  */
-export func infrastructure() {
+export func infrastructure() as list of string {
     return [
         "api",
         "www",
@@ -109,7 +109,7 @@ export func infrastructure() {
  * decks are trusted by.
  * @return {list of string} the reserved names
  */
-export func project() {
+export func project() as list of string {
     return [
         "jennifer",
         "jvc",
@@ -129,7 +129,7 @@ export func project() {
  * `@undefined` are what a broken client sends for nothing.
  * @return {list of string} the reserved names
  */
-export func placeholder() {
+export func placeholder() as list of string {
     return [
         "test",
         "testing",
@@ -159,7 +159,7 @@ export func placeholder() {
  * name is held.
  * @return {list of string} the full reserved list
  */
-export func defaults() {
+export func defaults() as list of string {
     def out as list of string init [];
     def seen as map of string to bool init {};
     for (def group in [authority(), infrastructure(), project(), placeholder()]) {
@@ -181,7 +181,7 @@ export func defaults() {
  * @param names {list of string} the names to check
  * @return {list of string} those that are not valid scope names ([] when all are)
  */
-export func invalidAmong(names as list of string) {
+export func invalidAmong(names as list of string) as list of string {
     def bad as list of string init [];
     for (def name in $names) {
         if (not deckname.isScopeIdent($name)) {

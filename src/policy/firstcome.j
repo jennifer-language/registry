@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `firstcome` claim policy: any authenticated subject may claim any scope
@@ -36,6 +36,6 @@ func anyUnreserved(subject as identity.Subject, scope as string, reserved as lis
  * The first-come policy.
  * @return {policy.Policy} a policy allowing any unreserved scope
  */
-export func policy() {
+export func policy() as policy.Policy {
     return policy.Policy{name: "firstcome", mayClaim: anyUnreserved};
 }

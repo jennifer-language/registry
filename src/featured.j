@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The featured decks on the landing page: one deck per card, each chosen by a
@@ -94,7 +94,7 @@ def struct Measured {
  * @return {json.Value} up to `MAX_PICKS` cards as a list of objects with the
  *     `Pick` fields, in card order
  */
-export func build(db as flatdb.DB, index as json.Value, now as int) {
+export func build(db as flatdb.DB, index as json.Value, now as int) as json.Value {
     def decks as list of Measured init measure($db, $index, $now);
     def taken as map of string to bool init {};
     def picks as list of Pick init [];
@@ -162,7 +162,7 @@ export func build(db as flatdb.DB, index as json.Value, now as int) {
  * @param picks {json.Value} the list from `build`
  * @return {list of Pick} the cards, in order
  */
-export func fromJson(picks as json.Value) {
+export func fromJson(picks as json.Value) as list of Pick {
     def out as list of Pick init [];
     for (def i in 0..json.length($picks, "")) {
         def at as string init "/" + convert.toString($i);

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for constraint.j. Run with:
 #
@@ -247,7 +247,7 @@ func testWhatTheGrammarDoesNotSayIsInvalid() {
 }
 
 func testAnInvalidConstraintMatchesNothing() {
-    # `^abc` used to read as `^0`, and `^ 1.2.0` chose a 0.x release
+    # `^abc` is not `^0`, and `^ 1.2.0` chooses no 0.x release
     testing.assertFalse(satisfies("0.9.0", "^abc"));
     testing.assertFalse(satisfies("0.9.0", "^ 1.2.0"));
     testing.assertFalse(satisfies("1.9.9", "^ 1.2.0"));
@@ -266,7 +266,7 @@ func testANumberTooLargeToHoldIsNotUsable() {
 }
 
 func testHugeNumbersNeverThrow() {
-    # these used to throw from inside a comparison, which made a whole listing fail
+    # none of these throws from inside a comparison, which would fail a whole listing
     testing.assertFalse(satisfies("99999999999999999999.0.0", "*"));
     testing.assertFalse(satisfies("1.0.0", "^9223372036854775807"));
     testing.assertFalse(satisfies("1.0.0", ">=99999999999999999999.0.0"));
@@ -282,7 +282,7 @@ func testTheFailureHintSkipsUnusableVersions() {
 }
 
 func testALeadingZeroInAPartialIsInvalid() {
-    # SemVer forbids a leading zero; `^01.2` used to read as `^1.2`
+    # SemVer forbids a leading zero; `^01.2` is not `^1.2`
     for (def c in ["^01.2", "~00", "^1.02", "~1.2.03", ">=01.0.0", "01.0.0"]) {
         testing.assertFalse(isValidConstraint($c));
     }
@@ -313,7 +313,7 @@ func testOnlyAsciiSpaceAndTabAroundAConstraintAreIgnored() {
     }
 }
 
-# --- 2026-10-26 audit: G9 ----------------------------------------------------
+# --- matches and satisfies ----------------------------------------------------
 
 # The parse-once path is the same predicate as satisfies, over every form.
 func testMatchesAgreesWithSatisfies() {

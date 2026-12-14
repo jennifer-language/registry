@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Transitive dependency resolution: given a set of root requirements (deck name
@@ -90,7 +90,7 @@ import "./deckname.j" as deckname;
 import "./enginerange.j" as enginerange;
 
 # The resolution rounds allowed beyond the catalog's own size before declaring
-# non-convergence. A chain settles in one round now that a deck is picked as
+# non-convergence. A chain settles in one round, since a deck is picked as
 # the walk reaches it, but revisions can still cascade one round per level (each
 # stale early pick replaced, and what it held up re-picked, a round later), so
 # the bound stays this plus two per deck the catalog knows: a fixed 1000 failed
@@ -320,8 +320,8 @@ def struct Walk {
 # accumulate builds the per-deck constraint set for one round: the roots, plus
 # the requirements of every chosen (deck, version) **reachable from the roots**
 # through the current choices. A deck chosen last round that nothing reachable
-# requires any more contributes nothing: counting its requirements anyway kept a
-# dropped deck imposing constraints, which could fail a graph that has a
+# requires any more contributes nothing: counting its requirements anyway would
+# keep a dropped deck imposing constraints, which could fail a graph that has a
 # solution, or keep two decks swapping in and out of it forever.
 #
 # A deck reached for the first time, with no choice, is picked early under the
@@ -677,7 +677,7 @@ func cycleResult(chosen as map of string to string, missing as list of string) {
  * @param roots {map of string to string} the root requirements (name -> constraint)
  * @return {GraphResult} the resolution outcome
  */
-export func resolveGraph(cat as catalog.Catalog, roots as map of string to string) {
+export func resolveGraph(cat as catalog.Catalog, roots as map of string to string) as GraphResult {
     return resolveCounted($cat, $roots, Target{engine: "", version: ""}).result;
 }
 
@@ -695,7 +695,7 @@ export func resolveGraph(cat as catalog.Catalog, roots as map of string to strin
 export func resolveGraphOn(
     cat as catalog.Catalog,
     roots as map of string to string,
-    target as Target) {
+    target as Target) as GraphResult {
     return resolveCounted($cat, $roots, $target).result;
 }
 

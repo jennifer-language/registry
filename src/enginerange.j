@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The `[engines]` range of a deck and whether an interpreter version admits
@@ -130,7 +130,7 @@ func refused(problem as string) {
  * @param range {string} the range text
  * @return {Range} the parsed range, or one with `ok` false and a `problem`
  */
-export func parse(range as string) {
+export func parse(range as string) as Range {
     if (not strings.startsWith($range, ">=")) {
         return refused("an engine range starts with a \">=\" floor");
     }
@@ -168,7 +168,7 @@ export func parse(range as string) {
  * @param range {string} the range text
  * @return {bool} true for `>=X.Y.Z` or `>=X.Y.Z <A.B.C` with the bound above the floor
  */
-export func isValidRange(range as string) {
+export func isValidRange(range as string) as bool {
     return parse($range).ok;
 }
 
@@ -178,7 +178,7 @@ export func isValidRange(range as string) {
  * @param name {string} the `[engines]` key
  * @return {bool} true for the two Jennifer engines
  */
-export func isEngineKey(name as string) {
+export func isEngineKey(name as string) as bool {
     def key as string init strings.lower($name);
     return $key == "jennifer" or $key == "jennifer-tiny";
 }
@@ -190,7 +190,7 @@ export func isEngineKey(name as string) {
  * @param version {string} the interpreter version
  * @return {bool} true for a development build
  */
-export func isDevBuild(version as string) {
+export func isDevBuild(version as string) as bool {
     return $version == "dev" or strings.contains($version, "-dev");
 }
 
@@ -216,7 +216,7 @@ func coreOf(version as string) {
  * @param version {string} the interpreter version
  * @return {bool} true when `admits` can answer for it
  */
-export func isKnownVersion(version as string) {
+export func isKnownVersion(version as string) as bool {
     return isDevBuild($version) or coreOf($version).ok;
 }
 
@@ -229,7 +229,7 @@ export func isKnownVersion(version as string) {
  * @param version {string} the interpreter version, prerelease and build included
  * @return {bool} true when the version is inside the range
  */
-export func admits(range as string, version as string) {
+export func admits(range as string, version as string) as bool {
     def r as Range init parse($range);
     if (not $r.ok) {
         return false;
@@ -254,7 +254,10 @@ export func admits(range as string, version as string) {
  * @param version {string} its version, "" when unknown
  * @return {bool} true when the version may be installed for this interpreter
  */
-export func runsOn(engines as map of string to string, engine as string, version as string) {
+export func runsOn(
+    engines as map of string to string,
+    engine as string,
+    version as string) as bool {
     if (len($engines) == 0) {
         return true;
     }
@@ -272,7 +275,7 @@ export func runsOn(engines as map of string to string, engine as string, version
  * @param engine {string} the engine name
  * @return {string} the range, or ""
  */
-export func rangeFor(engines as map of string to string, engine as string) {
+export func rangeFor(engines as map of string to string, engine as string) as string {
     def want as string init strings.lower($engine);
     for (def key in $engines) {
         if (strings.lower($key) == $want) {
