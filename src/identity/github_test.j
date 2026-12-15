@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for the GitHub identity provider. Run with:
 #
@@ -218,4 +218,25 @@ func testAJsonAnswerReadsAsBefore() {
         pollFromResponse(200, '{"error":"authorization_pending"}').state,
         identity.STATE_PENDING);
     testing.assertEqual(pollFromResponse(200, '{"access_token":"gho_x"}').accessToken, "gho_x");
+}
+
+# --- organisation admins (8.9: who may bind a trusted publisher) ---------------
+
+func testAnActiveAdminAdministers() {
+    def out as list of string init adminsFrom(membershipDoc("active", "admin", 42));
+    testing.assertEqual(len($out), 1);
+    testing.assertEqual($out[0], "42");
+}
+
+func testAMemberDoesNotAdminister() {
+    testing.assertEqual(len(adminsFrom(membershipDoc("active", "member", 42))), 0);
+    testing.assertEqual(len(adminsFrom(membershipDoc("active", "billing_manager", 42))), 0);
+}
+
+func testAPendingAdminDoesNotAdminister() {
+    testing.assertEqual(len(adminsFrom(membershipDoc("pending", "admin", 42))), 0);
+}
+
+func testAdminsOfAnUnexpectedPayloadAreNone() {
+    testing.assertEqual(len(adminsFrom(json.map())), 0);
 }

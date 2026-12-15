@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -71,7 +71,7 @@ func baseFor(cfg as identity.Config) {
  * @param which {string} "device", "token", "authorize", or "user"
  * @return {string} the absolute URL
  */
-export func endpointFor(cfg as identity.Config, which as string) {
+export func endpointFor(cfg as identity.Config, which as string) as string {
     def base as string init baseFor($cfg);
     match ($which) {
         when "device" { return identity.endpoint($base, $base, "/oauth/authorize_device"); }
@@ -86,7 +86,7 @@ export func endpointFor(cfg as identity.Config, which as string) {
  * @param cfg {identity.Config} the provider configuration
  * @return {string} the scope string
  */
-export func scopesFor(cfg as identity.Config) {
+export func scopesFor(cfg as identity.Config) as string {
     if (strings.trim($cfg.scopes) == "") {
         return DEFAULT_SCOPES;
     }
@@ -100,7 +100,7 @@ export func scopesFor(cfg as identity.Config) {
  * @return {identity.Subject} the caller
  * @throws {Error} when the payload carries no id
  */
-export func subjectFrom(cfg as identity.Config, doc as json.Value) {
+export func subjectFrom(cfg as identity.Config, doc as json.Value) as identity.Subject {
     if (not json.has($doc, "/id")) {
         throw Error{
             kind: "identity",
@@ -123,7 +123,8 @@ export func subjectFrom(cfg as identity.Config, doc as json.Value) {
         id: convert.toString(json.asInt($doc, "/id")),
         login: $login,
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -133,7 +134,7 @@ export func subjectFrom(cfg as identity.Config, doc as json.Value) {
  * @return {identity.Device} the issued authorization
  * @throws {Error} when the provider refused
  */
-export func deviceFrom(doc as json.Value) {
+export func deviceFrom(doc as json.Value) as identity.Device {
     if (json.has($doc, "/error")) {
         throw Error{
             kind: "identity",
@@ -157,7 +158,7 @@ export func deviceFrom(doc as json.Value) {
  * @param doc {json.Value} the decoded response
  * @return {identity.Poll} the outcome
  */
-export func pollFrom(doc as json.Value) {
+export func pollFrom(doc as json.Value) as identity.Poll {
     def code as string init "";
     if (json.has($doc, "/error")) {
         $code = json.asString($doc, "/error");
@@ -261,15 +262,14 @@ func subjectOf(cfg as identity.Config, accessToken as string) {
 # GitHub only (8.7); an empty answer makes an organisation scope unwritable
 # through this provider.
 func membershipsOf(cfg as identity.Config, accessToken as string) {
-    def none as map of string to string init {};
-    return $none;
+    return identity.noMemberships();
 }
 
 /**
  * The GitLab identity provider.
  * @return {identity.Provider} the vtable; every call takes an `identity.Config`
  */
-export func provider() {
+export func provider() as identity.Provider {
     return identity.Provider{
         name: "gitlab",
         discover: discoverOf,

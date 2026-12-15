@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for the GitLab identity provider. Run with:
 #
@@ -57,7 +57,7 @@ func testScopeDefaultUsesGitlabsSpelling() {
 func testTheProviderCanBeBuilt() {
     # every name in the vtable must exist, or the server fails to boot
     def p as identity.Provider init provider();
-    testing.assertEqual(len($p.memberships(hosted(), "any-token")), 0);
+    testing.assertEqual(len($p.memberships(hosted(), "any-token").orgs), 0);
 }
 
 func testTheClientSecretIsSentOnlyWhenConfigured() {

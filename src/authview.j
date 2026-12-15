@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -86,7 +86,7 @@ func pending(db as flatdb.DB) {
  * @param cfg {Config} the configuration to test
  * @return {bool} true when the auth surface should be served
  */
-export func enabled(cfg as Config) {
+export func enabled(cfg as Config) as bool {
     return not ($cfg.providerConfig.clientId == "") and len($cfg.signingKey) > 0;
 }
 
@@ -97,7 +97,7 @@ export func enabled(cfg as Config) {
  * @param field {string} the field name
  * @return {string} the value, or "" when absent or unparseable
  */
-export func bodyField(body as string, field as string) {
+export func bodyField(body as string, field as string) as string {
     try {
         def doc as json.Value init json.decode($body);
         if (not json.has($doc, "/" + $field)) {
@@ -116,7 +116,7 @@ export func bodyField(body as string, field as string) {
  * @param state {string} an `identity.Poll` state other than "ok"
  * @return {AuthReply} the reply for that state
  */
-export func stateReply(db as flatdb.DB, state as string, detail as string) {
+export func stateReply(db as flatdb.DB, state as string, detail as string) as AuthReply {
     match ($state) {
         when "pending" { return pending($db); }
         when "slowDown" {
@@ -154,6 +154,7 @@ export func stateReply(db as flatdb.DB, state as string, detail as string) {
  * @param subject {string} the provider's subject id (8.1)
  * @param login {string} the provider login, carried as a display label
  * @param orgs {map of string to string} the organisations read at login (8.7)
+ * @param admins {list of string} the ids of those the account administers
  * @param checkedAt {int} when those memberships were read (Unix seconds). Carried
  *     separately so a refresh can reissue them without pretending they are fresh.
  * @param now {int} the current time (Unix seconds)
@@ -165,19 +166,24 @@ export func issue(
     subject as string,
     login as string,
     orgs as map of string to string,
+    admins as list of string,
     checkedAt as int,
-    now as int) {
+    now as int) as AuthReply {
     def bearer as string init token.mint(
         $cfg.signingKey,
         $cfg.providerConfig.name,
         $subject,
         $login,
         $orgs,
+        $admins,
         $checkedAt,
         $cfg.tokenTtl,
         $now);
     def refreshToken as string init token.newRefresh();
+    # Expired tokens go first; then, at `store.MAX_REFRESH` live ones, the
+    # account's oldest, so a login loop cannot grow the table (it keeps working).
     def out as flatdb.DB init store.purgeExpiredRefresh($db, $now);
+    $out = store.evictOldestRefresh($out, $subject, store.MAX_REFRESH - 1);
     $out = store.putRefresh(
         $out,
         token.fingerprint($refreshToken),
@@ -186,7 +192,8 @@ export func issue(
             login: $login,
             expiresAt: $now + $cfg.refreshTtl,
             orgs: $orgs,
-            orgsCheckedAt: $checkedAt
+            orgsCheckedAt: $checkedAt,
+            orgAdmins: $admins
         });
     def body as json.Value init json.map();
     $body = json.set($body, "/token", $bearer);
@@ -214,7 +221,7 @@ export func issue(
  * @param orgs {map of string to string} folded login to provider id
  * @return {json.Value} the logins as a sorted JSON list
  */
-export func orgNames(orgs as map of string to string) {
+export func orgNames(orgs as map of string to string) as json.Value {
     def out as json.Value init json.list();
     for (def name in lists.sort(maps.keys($orgs))) {
         $out = json.append($out, "", $name);
@@ -229,7 +236,7 @@ export func orgNames(orgs as map of string to string) {
  * @param db {flatdb.DB} the store, returned untouched
  * @return {AuthReply} a 200 carrying the codes to show the user
  */
-export func device(cfg as Config, db as flatdb.DB) {
+export func device(cfg as Config, db as flatdb.DB) as AuthReply {
     if (not enabled($cfg)) {
         return fail($db, 404, "this registry does not accept logins");
     }
@@ -256,6 +263,7 @@ export func device(cfg as Config, db as flatdb.DB) {
  * @field subject {string} the provider's subject id (8.1)
  * @field login {string} the account's login, a display label
  * @field orgs {map of string to string} folded organisation login to provider id
+ * @field orgAdmins {list of string} the ids of those the account administers
  * @field accessToken {string} the provider's token, for `issueLogin` to keep
  *     sealed or drop; never part of any reply
  */
@@ -265,6 +273,7 @@ export def struct Login {
     subject as string,
     login as string,
     orgs as map of string to string,
+    orgAdmins as list of string,
     accessToken as string
 };
 
@@ -277,7 +286,16 @@ func noStore() {
 # early wraps an answer that ends the exchange before any account is known.
 func early(reply as AuthReply) {
     def none as map of string to string init {};
-    return Login{ok: false, reply: $reply, subject: "", login: "", orgs: $none, accessToken: ""};
+    def nobody as list of string init [];
+    return Login{
+        ok: false,
+        reply: $reply,
+        subject: "",
+        login: "",
+        orgs: $none,
+        orgAdmins: $nobody,
+        accessToken: ""
+    };
 }
 
 /**
@@ -296,7 +314,7 @@ func early(reply as AuthReply) {
  * @param body {string} the raw request body
  * @return {Login} the identified account, or an early answer
  */
-export func login(cfg as Config, body as string) {
+export func login(cfg as Config, body as string) as Login {
     if (not enabled($cfg)) {
         return early(fail(noStore(), 404, "this registry does not accept logins"));
     }
@@ -414,12 +432,11 @@ func identify(cfg as Config, accessToken as string) {
     # into a reply. Memberships are read only here (8.7). A provider that cannot
     # answer returns none, so an organisation scope is unwritable rather than
     # writable by anybody.
-    def orgs as map of string to string init {};
+    def held as identity.Memberships init identity.noMemberships();
     try {
-        $orgs = $cfg.provider.memberships($cfg.providerConfig, $accessToken);
+        $held = $cfg.provider.memberships($cfg.providerConfig, $accessToken);
     } catch (err) {
-        def none as map of string to string init {};
-        $orgs = $none;
+        $held = identity.noMemberships();
     }
     # The subject is stored and compared as an opaque string (8.1); an OIDC `sub`
     # is often a UUID.
@@ -431,7 +448,8 @@ func identify(cfg as Config, accessToken as string) {
         reply: pending(noStore()),
         subject: $who.id,
         login: $who.login,
-        orgs: $orgs,
+        orgs: $held.orgs,
+        orgAdmins: $held.admins,
         accessToken: $accessToken
     };
 }
@@ -466,7 +484,7 @@ func numericId(id as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {AuthReply} the outcome, and the store to persist on success
  */
-export func issueLogin(cfg as Config, db as flatdb.DB, got as Login, now as int) {
+export func issueLogin(cfg as Config, db as flatdb.DB, got as Login, now as int) as AuthReply {
     if (not $got.ok) {
         return AuthReply{status: $got.reply.status, body: $got.reply.body, db: $db, changed: false};
     }
@@ -478,7 +496,7 @@ export func issueLogin(cfg as Config, db as flatdb.DB, got as Login, now as int)
             forgecred.seal($cfg.signingKey, $got.accessToken),
             $now);
     }
-    return issue($cfg, $out, $got.subject, $got.login, $got.orgs, $now, $now);
+    return issue($cfg, $out, $got.subject, $got.login, $got.orgs, $got.orgAdmins, $now, $now);
 }
 
 /**
@@ -491,7 +509,7 @@ export func issueLogin(cfg as Config, db as flatdb.DB, got as Login, now as int)
  * @param now {int} the current time (Unix seconds)
  * @return {AuthReply} the outcome, and the store to persist on success
  */
-export func token(cfg as Config, db as flatdb.DB, body as string, now as int) {
+export func token(cfg as Config, db as flatdb.DB, body as string, now as int) as AuthReply {
     return issueLogin($cfg, $db, login($cfg, $body), $now);
 }
 
@@ -526,7 +544,7 @@ export def const GRANT_UNKNOWN as string init "unknown";
  * @param body {string} the raw request body, carrying `refreshToken`
  * @return {string} one of the `GRANT_` values, or ""
  */
-export func checkGrant(cfg as Config, db as flatdb.DB, body as string) {
+export func checkGrant(cfg as Config, db as flatdb.DB, body as string) as string {
     def presented as string init bodyField($body, "refreshToken");
     if ($presented == "" or not store.hasRefresh($db, token.fingerprint($presented))) {
         return "";
@@ -573,7 +591,12 @@ export func checkGrant(cfg as Config, db as flatdb.DB, body as string) {
  * @param grant {string} what `checkGrant` answered
  * @return {AuthReply} a new token pair, or a 401 the client answers by logging in
  */
-export func refresh(cfg as Config, db as flatdb.DB, body as string, now as int, grant as string) {
+export func refresh(
+    cfg as Config,
+    db as flatdb.DB,
+    body as string,
+    now as int,
+    grant as string) as AuthReply {
     if (not enabled($cfg)) {
         return fail($db, 404, "this registry does not accept logins");
     }
@@ -634,7 +657,15 @@ export func refresh(cfg as Config, db as flatdb.DB, body as string, now as int, 
     def rotated as flatdb.DB init store.deleteRefresh($db, $print);
     # Keep `orgsCheckedAt`: a refresh proves possession of a token, not continued
     # membership, so advancing it would make a stale membership renewable forever.
-    return issue($cfg, $rotated, $rec.subject, $rec.login, $rec.orgs, $rec.orgsCheckedAt, $now);
+    return issue(
+        $cfg,
+        $rotated,
+        $rec.subject,
+        $rec.login,
+        $rec.orgs,
+        $rec.orgAdmins,
+        $rec.orgsCheckedAt,
+        $now);
 }
 
 /**
@@ -644,7 +675,7 @@ export func refresh(cfg as Config, db as flatdb.DB, body as string, now as int, 
  * @return {token.Identity} the caller
  * @throws {Error} when the header is absent, malformed, or the token is invalid
  */
-export func authenticate(cfg as Config, header as string) {
+export func authenticate(cfg as Config, header as string) as token.Identity {
     # The scheme is case-insensitive (RFC 7235 2.1); the token is not.
     if (len($header) < 8 or not (strings.lower($header[..7]) == "bearer ")) {
         throw Error{kind: "auth", message: "missing bearer token", file: "", line: 0, col: 0};

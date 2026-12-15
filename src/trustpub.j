@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Trusted publishing: a CI job publishes with no stored credential
@@ -33,6 +33,7 @@ use convert;
 import "http.j" as http;
 import "jwt.j" as jwt;
 import "./deckname.j" as deckname;
+import "./config.j" as config;
 
 # The providers whose claim shapes are known. A token from anything else is
 # refused: reading the wrong claim would compare a repository id against a
@@ -87,6 +88,13 @@ export def struct Claims {
  * @field deck {string} the deck this binding writes to
  * @field pending {bool} true before the deck exists (8.9 first publish)
  * @field createdAt {string} when it was registered (Unix seconds as text)
+ * @field creatorProvider {string} the identity provider of whoever registered
+ *     it ("" for an operator, or a binding recorded before creators were)
+ * @field creatorSubject {string} their subject id (8.1)
+ * @field creatorLogin {string} their login, a display label
+ * @field creatorRole {string} what they registered it as: `ROLE_OPERATOR`,
+ *     `ROLE_OWNER` or `ROLE_ADMIN`; "" for a binding recorded before creators
+ *     were, which an organisation scope does not honour (`hasStanding`)
  */
 export def struct Binding {
     provider as string,
@@ -96,8 +104,66 @@ export def struct Binding {
     refPattern as string,
     deck as string,
     pending as bool,
-    createdAt as string
+    createdAt as string,
+    creatorProvider as string,
+    creatorSubject as string,
+    creatorLogin as string,
+    creatorRole as string
 };
+
+/** `Binding.creatorRole` for a binding an operator registered (`deckadmin trust`). */
+export def const ROLE_OPERATOR as string init "operator";
+/** `Binding.creatorRole` for one the owner of a user scope registered. */
+export def const ROLE_OWNER as string init "owner";
+/** `Binding.creatorRole` for one an organisation admin registered. */
+export def const ROLE_ADMIN as string init "admin";
+
+/**
+ * Whether a binding may authorise publishing under its scope (8.9). Under a
+ * user scope every binding does: only its owner or an operator could register
+ * one. Under an organisation scope only one an operator or an admin of the
+ * organisation registered does: a member's could outlive the membership, and
+ * one recorded before creators were cannot be told apart from a member's.
+ * @param b {Binding} the binding
+ * @param orgScope {bool} whether its scope is an organisation scope
+ * @return {bool} true when it stands
+ */
+export func hasStanding(b as Binding, orgScope as bool) as bool {
+    if (not $orgScope) {
+        return true;
+    }
+    return $b.creatorRole == ROLE_OPERATOR or $b.creatorRole == ROLE_ADMIN;
+}
+
+/**
+ * The checks on a verified token that need no binding and no forge (8.9): a
+ * known provider, this registry's audience, the configured issuer, and a
+ * repository id. Made before anything is read for the publish, so a token
+ * for another service, issuer or audience costs the registry nothing; `check`
+ * repeats them against the binding.
+ * @param c {Claims} the verified token's claims
+ * @param audience {string} the audience this registry requires
+ * @param issuer {string} the issuer required for the provider
+ * @return {Verdict} allowed, or why not
+ */
+export func precheck(c as Claims, audience as string, issuer as string) as Verdict {
+    if (not isKnownProvider($c.provider)) {
+        return no("unknown CI provider: " + $c.provider);
+    }
+    if (strings.trim($audience) == "") {
+        return no("this registry has no trusted-publishing audience configured");
+    }
+    if (not lists.contains($c.audiences, $audience)) {
+        return no("token audience is not this registry");
+    }
+    if (strings.trim($issuer) == "" or not ($c.issuer == $issuer)) {
+        return no("token was not issued by " + $issuer);
+    }
+    if ($c.repositoryId == "") {
+        return no("the token carries no repository id");
+    }
+    return Verdict{allowed: true, reason: ""};
+}
 
 /**
  * The outcome of matching a token to a binding.
@@ -126,7 +192,7 @@ export def const PENDING_TTL_SECONDS as int init 2592000;
  * @param now {int} the current time (Unix seconds)
  * @return {bool} true when it may no longer be used
  */
-export func pendingExpired(b as Binding, now as int) {
+export func pendingExpired(b as Binding, now as int) as bool {
     if (not $b.pending or $b.createdAt == "") {
         return false;
     }
@@ -149,7 +215,7 @@ export func pendingExpired(b as Binding, now as int) {
  * @param pattern {string} the pattern as submitted
  * @return {string} the complaint, or ""
  */
-export func refPatternProblem(pattern as string) {
+export func refPatternProblem(pattern as string) as string {
     if (not strings.startsWith($pattern, "refs/")) {
         return "`refs` must be a full ref under refs/, such as refs/tags/v1.0.0";
     }
@@ -168,7 +234,7 @@ export func refPatternProblem(pattern as string) {
  * @param issuer {string} the issuer this registry accepts ("" accepts none)
  * @return {bool} true when it should be verified as an identity token
  */
-export func isIdentityToken(token as string, issuer as string) {
+export func isIdentityToken(token as string, issuer as string) as bool {
     if ($issuer == "" or len(strings.split($token, ".")) != 3) {
         return false;
     }
@@ -185,7 +251,7 @@ export func isIdentityToken(token as string, issuer as string) {
  * @param provider {string} the provider name
  * @return {bool} true when claims can be read from it
  */
-export func isKnownProvider(provider as string) {
+export func isKnownProvider(provider as string) as bool {
     return $provider == GITHUB or $provider == GITLAB or $provider == GITEA;
 }
 
@@ -233,7 +299,7 @@ func text(doc as json.Value, pointer as string) {
  * @param claim {string} the raw workflow claim
  * @return {string} the workflow path alone
  */
-export func workflowPath(claim as string) {
+export func workflowPath(claim as string) as string {
     def at as int init strings.indexOf($claim, "@");
     if ($at < 0) {
         return $claim;
@@ -250,7 +316,7 @@ export func workflowPath(claim as string) {
  * @param doc {json.Value} the verified token's claim set
  * @return {Claims} the extracted claims; empty fields for an unknown provider
  */
-export func claimsFrom(provider as string, doc as json.Value) {
+export func claimsFrom(provider as string, doc as json.Value) as Claims {
     def out as Claims init Claims{
         provider: $provider,
         issuer: text($doc, "/iss"),
@@ -323,7 +389,7 @@ func fullRef(ref as string, refType as string) {
  * @param now {int} the current time, Unix seconds
  * @return {Verdict} allowed, or why not
  */
-export func matchesRelease(c as Claims, tag as string, commit as string, now as int) {
+export func matchesRelease(c as Claims, tag as string, commit as string, now as int) as Verdict {
     if ($c.issuedAt > $now + 60) {
         return no("the token was issued in the future");
     }
@@ -349,7 +415,7 @@ export func matchesRelease(c as Claims, tag as string, commit as string, now as 
  * @param ref {string} the ref from the token
  * @return {bool} true when the ref is permitted
  */
-export func refMatches(pattern as string, ref as string) {
+export func refMatches(pattern as string, ref as string) as bool {
     if ($pattern == "") {
         return true;
     }
@@ -371,7 +437,7 @@ export func refMatches(pattern as string, ref as string) {
  * @param configuredIssuer {string} the deployment's configured issuer ("" if none)
  * @return {string} the issuer to require, or "" when none can be determined
  */
-export func expectedIssuer(provider as string, configuredIssuer as string) {
+export func expectedIssuer(provider as string, configuredIssuer as string) as string {
     if (not (strings.trim($configuredIssuer) == "")) {
         return strings.trim($configuredIssuer);
     }
@@ -395,7 +461,7 @@ export func expectedIssuer(provider as string, configuredIssuer as string) {
  * @param issuer {string} the issuer required for this provider
  * @return {Verdict} allow, or refuse naming the cause
  */
-export func check(b as Binding, c as Claims, audience as string, issuer as string) {
+export func check(b as Binding, c as Claims, audience as string, issuer as string) as Verdict {
     if (not isKnownProvider($c.provider)) {
         return no("unknown CI provider: " + $c.provider);
     }
@@ -441,7 +507,7 @@ export func check(b as Binding, c as Claims, audience as string, issuer as strin
  * @param deck {string} the deck name
  * @return {string} the folded key
  */
-export func keyFor(deck as string) {
+export func keyFor(deck as string) as string {
     return deckname.fold($deck);
 }
 
@@ -458,7 +524,7 @@ def const MAX_BYTES as int init 262144;
  * @param issuer {string} the issuer, with or without a trailing slash
  * @return {string} the discovery URL
  */
-export func discoveryUrl(issuer as string) {
+export func discoveryUrl(issuer as string) as string {
     def base as string init strings.trim($issuer);
     while (strings.endsWith($base, "/")) {
         $base = $base[..len($base) - 1];
@@ -470,39 +536,55 @@ export func discoveryUrl(issuer as string) {
  * Fetch an issuer's JWKS, following its discovery document.
  *
  * The only network call in this module: the discovery document names
- * `jwks_uri`, which is fetched in turn, so an issuer can move its keys.
+ * `jwks_uri`, which is fetched in turn, so an issuer can move its keys. The
+ * issuer and `jwks_uri` must be `https` (plain `http` to a loopback host only,
+ * for tests), since whoever can answer either chooses the keys every CI token
+ * is checked with, and both fetches must answer `200`.
  *
  * A caller should cache the result; fetching per request adds two round trips
  * to every publish and ties availability to the issuer's.
  * @param issuer {string} the issuer to fetch from
  * @return {string} the raw JWKS JSON
- * @throws {Error} when either request fails or the document has no `jwks_uri`
+ * @throws {Error} kind "trustpub" when a URL is not https, a fetch does not
+ *     answer 200, or the document has no `jwks_uri`; a failed request throws
+ *     as `http.send` does
  */
-export func fetchJwks(issuer as string) {
-    def headers as map of string to string init {"Accept": "application/json"};
-    def disco as http.Response init http.send(
-        "GET",
-        discoveryUrl($issuer),
-        $headers,
-        "",
-        http.Options{timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES});
-    def doc as json.Value init json.decode($disco.body);
-    if (not json.has($doc, "/jwks_uri")) {
-        throw Error{
-            kind: "trustpub",
-            message: "the OIDC discovery document for " + $issuer + " has no jwks_uri",
-            file: "",
-            line: 0,
-            col: 0
-        };
+export func fetchJwks(issuer as string) as string {
+    if (strings.trim($issuer) == "" or not config.secureBase($issuer)) {
+        trustpubError("the issuer " + $issuer + " is not an https URL");
     }
-    def keys as http.Response init http.send(
+    def disco as string init fetched(discoveryUrl($issuer), "the OIDC discovery document");
+    def doc as json.Value init json.decode($disco);
+    if (not json.has($doc, "/jwks_uri")) {
+        trustpubError("the OIDC discovery document for " + $issuer + " has no jwks_uri");
+    }
+    def keysUrl as string init json.asString($doc, "/jwks_uri");
+    if (strings.trim($keysUrl) == "" or not config.secureBase($keysUrl)) {
+        trustpubError("the jwks_uri of " + $issuer + " is not an https URL: " + $keysUrl);
+    }
+    return fetched($keysUrl, "the key set");
+}
+
+# fetched GETs `url` and returns its body, throwing kind "trustpub" naming
+# `what` unless the answer is `200`.
+func fetched(url as string, what as string) {
+    def headers as map of string to string init {"Accept": "application/json"};
+    def r as http.Response init http.send(
         "GET",
-        json.asString($doc, "/jwks_uri"),
+        $url,
         $headers,
         "",
         http.Options{timeoutMs: TIMEOUT_MS, maxBytes: MAX_BYTES});
-    return $keys.body;
+    if (not ($r.status == 200)) {
+        trustpubError(
+            $what + " at " + $url + " answered " + convert.toString($r.status) + ", not 200");
+    }
+    return $r.body;
+}
+
+# trustpubError throws the module's own error kind.
+func trustpubError(message as string) {
+    throw Error{kind: "trustpub", message: $message, file: "", line: 0, col: 0};
 }
 
 /**
@@ -519,7 +601,7 @@ export func fetchJwks(issuer as string) {
  * @return {Claims} the verified token's claims
  * @throws {Error} when the signature, the expiry, or the encoding is bad
  */
-export func verified(token as string, jwksJson as string, provider as string) {
+export func verified(token as string, jwksJson as string, provider as string) as Claims {
     # Field by field, not a literal: see token.j `requireExpiry` for why.
     def policy as jwt.Policy;
     $policy.requireExp = true;

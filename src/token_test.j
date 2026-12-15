@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for token.j. Run with:
 #
@@ -30,7 +30,7 @@ func otherKey() {
 # --- minting and verifying --------------------------------------------------
 
 func testRoundTripCarriesTheIdentity() {
-    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish());
+    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish());
     def who as Identity init verify(key(), ISSUER, $token);
     testing.assertEqual($who.subject, ACCOUNT);
     testing.assertEqual($who.login, "alice");
@@ -38,25 +38,25 @@ func testRoundTripCarriesTheIdentity() {
 }
 
 func testTokenIsACompactJwt() {
-    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish());
+    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish());
     # header.payload.signature
     testing.assertEqual(len(strings.split($token, ".")), 3);
 }
 
 func testSubjectIsTheAccountIdNotTheLogin() {
     # a login can be re-registered after a rename, so ownership binds to the id
-    def a as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish());
-    def b as string init mint(key(), ISSUER, ACCOUNT, "alice-renamed", {}, 0, 3600, nowish());
+    def a as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish());
+    def b as string init mint(key(), ISSUER, ACCOUNT, "alice-renamed", {}, [], 0, 3600, nowish());
     testing.assertEqual(verify(key(), ISSUER, $a).subject, verify(key(), ISSUER, $b).subject);
 }
 
 # The zero-argument shims assertThrows dispatches by name.
 func throwsOnForeignKey() {
-    verify(otherKey(), ISSUER, mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish()));
+    verify(otherKey(), ISSUER, mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish()));
 }
 
 func throwsOnTamperedToken() {
-    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish());
+    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish());
     verify(key(), ISSUER, $token[..len($token) - 2] + "xy");
 }
 
@@ -78,7 +78,7 @@ func testGarbageIsRejected() {
 
 func testExpiryIsEnforced() {
     # minted with a one-second life, then verified a minute later
-    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 1, PAST);
+    def token as string init mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 1, PAST);
     def threw as bool init false;
     try {
         verify(key(), ISSUER, $token);
@@ -126,10 +126,32 @@ func testDifferentTokensFingerprintDifferently() {
 # --- the issuer -------------------------------------------------------------
 
 func throwsOnForeignIssuer() {
-    verify(key(), "gitlab", mint(key(), ISSUER, ACCOUNT, "alice", {}, 0, 3600, nowish()));
+    verify(key(), "gitlab", mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish()));
 }
 
 func testATokenMintedForAnotherProviderIsRejected() {
     # the same subject id under another provider is another account
     testing.assertThrows("throwsOnForeignIssuer", "value");
+}
+
+func testTheOrganisationsAdministeredRoundTrip() {
+    # H1: an org-scope binding change needs the admin role read at login
+    def t as string init mint(
+        key(),
+        ISSUER,
+        ACCOUNT,
+        "alice",
+        {"acme": "9000"},
+        ["9000"],
+        0,
+        3600,
+        nowish());
+    def who as Identity init verify(key(), ISSUER, $t);
+    testing.assertEqual(len($who.orgAdmins), 1);
+    testing.assertEqual($who.orgAdmins[0], "9000");
+    def plain as Identity init verify(
+        key(),
+        ISSUER,
+        mint(key(), ISSUER, ACCOUNT, "alice", {}, [], 0, 3600, nowish()));
+    testing.assertEqual(len($plain.orgAdmins), 0);
 }

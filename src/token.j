@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The registry's own credential: minting and verifying the short-lived bearer
@@ -18,11 +18,12 @@
  * @module token
  * @example
  * import "./token.j" as token;
- * def t as string init token.mint($key, "github", "1234567", "alice", $orgs, $now, 3600, $now);
+ * def t as string init token.mint($key, "github", "1234567", "alice", $orgs, [], $now, 3600, $now);
  * def who as token.Identity init token.verify($key, "github", $t);
  */
 
 use json;
+use convert;
 use time;
 use hash;
 use crypto;
@@ -52,13 +53,17 @@ def const REFRESH_BYTES as int init 32;
  *     read at login (8.7)
  * @field orgsCheckedAt {int} when `orgs` was read (Unix seconds); 0 when the
  *     token carries no `orgsAt` claim
+ * @field orgAdmins {list of string} the ids of the organisations in `orgs` the
+ *     account administers, read with them; empty when the token carries no
+ *     `orgAdmins` claim
  */
 export def struct Identity {
     subject as string,
     login as string,
     expiresAt as int,
     orgs as map of string to string,
-    orgsCheckedAt as int
+    orgsCheckedAt as int,
+    orgAdmins as list of string
 };
 
 /**
@@ -73,6 +78,8 @@ export def struct Identity {
  * @param login {string} the provider login, carried as a display label
  * @param orgs {map of string to string} the organisations the account actively
  *     belongs to, folded login -> id, read at login (8.7)
+ * @param admins {list of string} the ids of those organisations the account
+ *     administers, read with them
  * @param checkedAt {int} when that membership was read (Unix seconds). Separate
  *     from `iat` because a refreshed token is newer than its memberships.
  * @param ttl {int} how long the token is valid, in seconds
@@ -85,9 +92,10 @@ export func mint(
     subject as string,
     login as string,
     orgs as map of string to string,
+    admins as list of string,
     checkedAt as int,
     ttl as int,
-    now as int) {
+    now as int) as string {
     def claims as json.Value init json.map();
     $claims = json.set($claims, "/iss", $issuer);
     $claims = json.set($claims, "/sub", $subject);
@@ -99,6 +107,11 @@ export func mint(
         $ids = json.set($ids, "/" + $name, $orgs[$name]);
     }
     $claims = json.set($claims, "/orgs", $ids);
+    def adminIds as json.Value init json.list();
+    for (def id in $admins) {
+        $adminIds = json.append($adminIds, "", $id);
+    }
+    $claims = json.set($claims, "/orgAdmins", $adminIds);
     $claims = json.set($claims, "/orgsAt", $checkedAt);
     return jwt.sign(ALG, $claims, $key);
 }
@@ -114,7 +127,7 @@ export func mint(
  * @return {Identity} the authenticated identity
  * @throws {Error} when the token is malformed, forged, expired, or foreign
  */
-export func verify(key as bytes, issuer as string, token as string) {
+export func verify(key as bytes, issuer as string, token as string) as Identity {
     def policy as jwt.Policy init requireExpiry();
     $policy.iss = $issuer;
     def claims as json.Value init jwt.verifyWith(ALG, $token, $key, $policy);
@@ -128,12 +141,19 @@ export func verify(key as bytes, issuer as string, token as string) {
     if (json.has($claims, "/orgsAt")) {
         $checkedAt = json.asInt($claims, "/orgsAt");
     }
+    def admins as list of string init [];
+    if (json.has($claims, "/orgAdmins")) {
+        for (def i in 0..json.length($claims, "/orgAdmins")) {
+            $admins[] = json.asString($claims, "/orgAdmins/" + convert.toString($i));
+        }
+    }
     return Identity{
         subject: json.asString($claims, "/sub"),
         login: json.asString($claims, "/login"),
         expiresAt: json.asInt($claims, "/exp"),
         orgs: $orgs,
-        orgsCheckedAt: $checkedAt
+        orgsCheckedAt: $checkedAt,
+        orgAdmins: $admins
     };
 }
 
@@ -142,7 +162,7 @@ export func verify(key as bytes, issuer as string, token as string) {
  * carries no claims; it is a lookup key into the store, so one use can revoke it.
  * @return {string} the refresh token
  */
-export func newRefresh() {
+export func newRefresh() as string {
     return encoding.toText("hex", crypto.randBytes(REFRESH_BYTES));
 }
 
@@ -154,7 +174,7 @@ export func newRefresh() {
  * @param token {string} the refresh token
  * @return {string} its fingerprint
  */
-export func fingerprint(token as string) {
+export func fingerprint(token as string) as string {
     def raw as bytes init encoding.encode("utf-8", $token);
     return encoding.toText("hex", hash.compute("sha256", $raw));
 }
@@ -163,14 +183,14 @@ export func fingerprint(token as string) {
  * The current time as Unix seconds. The only clock read in this module.
  * @return {int} the current time (Unix seconds)
  */
-export func now() {
+export func now() as int {
     return time.unix(time.utc());
 }
 
 # requireExpiry is a policy that requires `exp` and checks nothing else. It is
 # filled in field by field, not written as a literal: `jwt.Policy` is a struct
 # from a bundled .j module, so a literal must name every field, and a release
-# that adds one (`leeway`, after 0.25.0) would otherwise refuse to load this.
+# that adds one would otherwise refuse to load this.
 # A field left unset takes its zero value (no issuer, no audience, no leeway).
 func requireExpiry() {
     def policy as jwt.Policy;

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for trustpub.j. Run with:
 #
@@ -16,8 +16,11 @@ use encoding;
 use convert;
 use strings;
 use time;
+use httpd;
+use task;
 
-def const AUD as string init "jennifer-registry";
+# The registry's audience: the origin of its url (`config.trustpubAudienceOf`).
+def const AUD as string init "https://registry.example";
 def const ISS as string init "https://token.actions.githubusercontent.com";
 def const REPO_ID as string init "123456789";
 def const WORKFLOW as string init "acme/deck-routeros/.github/workflows/publish.yml";
@@ -32,7 +35,11 @@ func binding() {
         refPattern: "refs/tags/*",
         deck: "@acme/routeros",
         pending: false,
-        createdAt: "1700000000"
+        createdAt: "1700000000",
+        creatorProvider: "",
+        creatorSubject: "",
+        creatorLogin: "",
+        creatorRole: ""
     };
 }
 
@@ -123,6 +130,21 @@ func testATokenForADifferentRegistryIsRefused() {
     # a valid token from the same issuer, for somebody else
     def c as Claims init claimsFrom(GITHUB, json.set(token(), "/aud", "registry.other.example"));
     testing.assertFalse(allowed($c));
+}
+
+func testAnotherSpellingOfThisRegistryIsRefused() {
+    # the audience is compared exactly: a bare hostname, a trailing slash, a
+    # path, or other case is a token minted for another audience
+    for (def aud in [
+        "registry.example",
+        "https://registry.example/",
+        "https://registry.example/v1",
+        "https://Registry.example",
+        "https://registry.example:443"
+    ]) {
+        testing.assertFalse(allowed(claimsFrom(GITHUB, json.set(token(), "/aud", $aud))));
+    }
+    testing.assertTrue(allowed(claims()));
 }
 
 func testAnUnconfiguredAudienceRefusesEverything() {
@@ -397,4 +419,95 @@ func testAnIdentityTokenIsRecognisedByItsIssuer() {
     testing.assertFalse(isIdentityToken($token, ""));
     testing.assertFalse(isIdentityToken("jvcp_abc", "https://ci.example"));
     testing.assertFalse(isIdentityToken("a.b", "https://ci.example"));
+}
+
+# --- fetching the key set ------------------------------------------------------
+
+# serveIssuer answers one request per entry of `statuses`, with the matching
+# body, the way an issuer's discovery and JWKS endpoints would.
+func serveIssuer(srv as httpd.Server, statuses as list of int, bodies as list of string) {
+    for (def i in 0..len($statuses)) {
+        def req as httpd.Request init httpd.accept($srv);
+        httpd.setHeader($req, "Content-Type", "application/json");
+        httpd.respond($req, $statuses[$i], $bodies[$i]);
+    }
+    return null;
+}
+
+# jwksRefusal is the error `fetchJwks` throws for an issuer answering `statuses`
+# and `bodies` ("" in the body list is filled with the issuer's own address),
+# as "kind: message", or "" when it returned.
+func jwksRefusal(statuses as list of int, bodies as list of string) {
+    def srv as httpd.Server init httpd.listen("127.0.0.1:0");
+    defer httpd.shutdown($srv);
+    def issuer as string init "http://" + httpd.address($srv);
+    def filled as list of string init [];
+    for (def b in $bodies) {
+        $filled[] = strings.replace($b, "ISSUER", $issuer);
+    }
+    def server as task of null init spawn {
+        return serveIssuer($srv, $statuses, $filled);
+    };
+    def got as string init "";
+    try {
+        fetchJwks($issuer);
+    } catch (e) {
+        $got = $e.kind + ": " + $e.message;
+    }
+    task.wait($server);
+    return $got;
+}
+
+func testTheKeySetIsFetchedThroughDiscovery() {
+    testing.assertEqual(jwksRefusal([200, 200], ['{"jwks_uri":"ISSUER/keys"}', '{"keys":[]}']), "");
+}
+
+func testAKeyFetchThatIsNotA200IsRefused() {
+    # an error page is not a key set, nor a discovery document
+    testing.assertContains(
+        jwksRefusal([404], ["not found"]),
+        "trustpub: the OIDC discovery document at http://");
+    testing.assertContains(jwksRefusal([404], ["not found"]), "answered 404, not 200");
+    testing.assertContains(
+        jwksRefusal([200, 503], ['{"jwks_uri":"ISSUER/keys"}', '{"keys":[]}']),
+        "trustpub: the key set at http://");
+}
+
+func testAJwksUriThatIsNotHttpsIsRefused() {
+    # whoever answers it chooses the keys every CI token is checked with
+    for (def bad in ["ftp://127.0.0.1/keys", "http://127.0.0.2:1/keys", ""]) {
+        testing.assertContains(
+            jwksRefusal([200], ['{"jwks_uri":"' + $bad + '"}']),
+            "trustpub: the jwks_uri of http://127.0.0.1:");
+    }
+}
+
+func testAnIssuerThatIsNotHttpsIsNotAsked() {
+    def got as string init "";
+    try {
+        fetchJwks("http://127.0.0.2:1");
+    } catch (e) {
+        $got = $e.kind + ": " + $e.message;
+    }
+    testing.assertEqual($got, "trustpub: the issuer http://127.0.0.2:1 is not an https URL");
+}
+
+# --- H1, H3 -------------------------------------------------------------------
+
+func testOnlyAnAdminsOrOperatorsBindingStandsUnderAnOrgScope() {
+    def b as Binding init binding();
+    testing.assertTrue(hasStanding($b, false));
+    testing.assertFalse(hasStanding($b, true));
+    $b.creatorRole = ROLE_OWNER;
+    testing.assertFalse(hasStanding($b, true));
+    $b.creatorRole = ROLE_ADMIN;
+    testing.assertTrue(hasStanding($b, true));
+    $b.creatorRole = ROLE_OPERATOR;
+    testing.assertTrue(hasStanding($b, true));
+}
+
+func testThePrecheckRefusesWhatNoBindingCouldAccept() {
+    def c as Claims init claims();
+    $c.audiences = ["x"];
+    testing.assertFalse(precheck($c, "jennifer-registry", GITHUB_ISSUER).allowed);
 }

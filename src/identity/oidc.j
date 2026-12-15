@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -82,7 +82,7 @@ func requireBase(cfg as identity.Config) {
  * @param cfg {identity.Config} the provider configuration
  * @return {string} the absolute URL
  */
-export func discoveryUrl(cfg as identity.Config) {
+export func discoveryUrl(cfg as identity.Config) as string {
     def base as string init requireBase($cfg);
     return identity.endpoint($base, $base, DISCOVERY_PATH);
 }
@@ -93,7 +93,7 @@ export func discoveryUrl(cfg as identity.Config) {
  * @param field {string} the metadata field, e.g. `token_endpoint`
  * @return {string} the URL, or "" when the provider does not advertise it
  */
-export func endpointFrom(doc as json.Value, field as string) {
+export func endpointFrom(doc as json.Value, field as string) as string {
     if (not json.has($doc, "/" + $field)) {
         return "";
     }
@@ -107,7 +107,7 @@ export func endpointFrom(doc as json.Value, field as string) {
  * @param doc {json.Value} the decoded discovery document
  * @return {string} "device" or "authcode"
  */
-export func flowFrom(doc as json.Value) {
+export func flowFrom(doc as json.Value) as string {
     if (endpointFrom($doc, "device_authorization_endpoint") == "") {
         return "authcode";
     }
@@ -124,7 +124,7 @@ export func flowFrom(doc as json.Value) {
  * @return {identity.Subject} the caller
  * @throws {Error} when the payload carries no `sub`
  */
-export func subjectFrom(cfg as identity.Config, doc as json.Value) {
+export func subjectFrom(cfg as identity.Config, doc as json.Value) as identity.Subject {
     if (not json.has($doc, "/sub")) {
         throw Error{
             kind: "identity",
@@ -147,7 +147,8 @@ export func subjectFrom(cfg as identity.Config, doc as json.Value) {
         id: subText($doc),
         login: $login,
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -166,7 +167,7 @@ func subText(doc as json.Value) {
  * @return {identity.Device} the issued authorization
  * @throws {Error} when the provider refused
  */
-export func deviceFrom(doc as json.Value) {
+export func deviceFrom(doc as json.Value) as identity.Device {
     if (json.has($doc, "/error")) {
         throw Error{
             kind: "identity",
@@ -196,7 +197,7 @@ export func deviceFrom(doc as json.Value) {
  * @param doc {json.Value} the decoded response
  * @return {identity.Poll} the outcome
  */
-export func pollFrom(doc as json.Value) {
+export func pollFrom(doc as json.Value) as identity.Poll {
     def code as string init "";
     if (json.has($doc, "/error")) {
         $code = json.asString($doc, "/error");
@@ -352,15 +353,14 @@ func subjectOf(cfg as identity.Config, accessToken as string) {
 # GitHub only (8.7); an empty answer makes an organisation scope unwritable
 # through this provider.
 func membershipsOf(cfg as identity.Config, accessToken as string) {
-    def none as map of string to string init {};
-    return $none;
+    return identity.noMemberships();
 }
 
 /**
  * The generic OIDC identity provider.
  * @return {identity.Provider} the vtable; every call takes an `identity.Config`
  */
-export func provider() {
+export func provider() as identity.Provider {
     return identity.Provider{
         name: "oidc",
         discover: discoverOf,

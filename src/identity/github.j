@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -113,7 +113,7 @@ func optInt(doc as json.Value, field as string, fallback as int) {
  * @return {identity.Subject} the caller
  * @throws {Error} when the payload carries no id
  */
-export func subjectFrom(doc as json.Value) {
+export func subjectFrom(doc as json.Value) as identity.Subject {
     if (not json.has($doc, "/id")) {
         throw Error{
             kind: "identity",
@@ -132,7 +132,8 @@ export func subjectFrom(doc as json.Value) {
         id: convert.toString(json.asInt($doc, "/id")),
         login: $login,
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -142,7 +143,7 @@ export func subjectFrom(doc as json.Value) {
  * @return {identity.Device} the issued authorization
  * @throws {Error} when the provider refused
  */
-export func deviceFrom(doc as json.Value) {
+export func deviceFrom(doc as json.Value) as identity.Device {
     if (json.has($doc, "/error")) {
         throw Error{
             kind: "identity",
@@ -166,7 +167,7 @@ export func deviceFrom(doc as json.Value) {
  * @param doc {json.Value} the decoded response
  * @return {identity.Poll} the outcome
  */
-export func pollFrom(doc as json.Value) {
+export func pollFrom(doc as json.Value) as identity.Poll {
     def code as string init "";
     if (json.has($doc, "/error")) {
         $code = json.asString($doc, "/error");
@@ -195,7 +196,7 @@ export func pollFrom(doc as json.Value) {
  * @return {identity.Poll} the outcome
  * @throws {Error} kind "identity" for a provider fault worth retrying
  */
-export func pollFromResponse(status as int, body as string) {
+export func pollFromResponse(status as int, body as string) as identity.Poll {
     if ($status == 500) {
         return identity.Poll{
             state: identity.STATE_SPENT,
@@ -238,11 +239,12 @@ func hasText(doc as json.Value, field as string) {
  * - `role: "billing_manager"` is a finance role with no access to code.
  *
  * `admin` and `member` both count, this deployment's answer to 8.7's open
- * question; requiring `admin` would exclude most engineers who publish.
+ * question; requiring `admin` would exclude most engineers who publish. Who
+ * administers an organisation is read by `adminsFrom` from the same payload.
  * @param doc {json.Value} the decoded `/user/memberships/orgs` response
  * @return {map of string to string} folded organisation login -> numeric id
  */
-export func membershipsFrom(doc as json.Value) {
+export func membershipsFrom(doc as json.Value) as map of string to string {
     def out as map of string to string init {};
     if (not (json.typeOf($doc, "") == "list")) {
         return $out;
@@ -278,12 +280,46 @@ export func membershipsFrom(doc as json.Value) {
 }
 
 /**
+ * The ids of the organisations an account administers, read from GitHub's
+ * memberships payload: `state: "active"` and `role: "admin"`, the role GitHub
+ * gives organisation owners. Pure. Only these may change an organisation
+ * scope's trusted publishers (8.9).
+ * @param doc {json.Value} the decoded `/user/memberships/orgs` response
+ * @return {list of string} the numeric organisation ids, as text
+ */
+export func adminsFrom(doc as json.Value) as list of string {
+    def out as list of string init [];
+    if (not (json.typeOf($doc, "") == "list")) {
+        return $out;
+    }
+    for (def i in 0..json.length($doc, "")) {
+        def at as string init "/" + convert.toString($i);
+        if (not textIs($doc, $at + "/state", "active") or
+            not textIs($doc, $at + "/role", "admin")) {
+            continue;
+        }
+        if (not json.has($doc, $at + "/organization/id") or
+            not (json.typeOf($doc, $at + "/organization/id") == "int")) {
+            continue;
+        }
+        $out[] = convert.toString(json.asInt($doc, $at + "/organization/id"));
+    }
+    return $out;
+}
+
+# textIs reports whether a field is a string equal to `want`.
+func textIs(doc as json.Value, field as string, want as string) {
+    return json.has($doc, $field) and json.typeOf($doc, $field) == "string" and
+        json.asString($doc, $field) == $want;
+}
+
+/**
  * The endpoints this provider uses, given a configured base.
  * @param cfg {identity.Config} the provider configuration
  * @param which {string} "device", "token", "memberships", or "user" (the default)
  * @return {string} the absolute URL
  */
-export func endpointFor(cfg as identity.Config, which as string) {
+export func endpointFor(cfg as identity.Config, which as string) as string {
     match ($which) {
         when "device" { return identity.endpoint($cfg.baseUrl, WEB_BASE, "/login/device/code"); }
         when "token" {
@@ -307,7 +343,7 @@ export func endpointFor(cfg as identity.Config, which as string) {
  * @param cfg {identity.Config} the provider configuration
  * @return {string} the scope string
  */
-export func scopesFor(cfg as identity.Config) {
+export func scopesFor(cfg as identity.Config) as string {
     if (strings.trim($cfg.scopes) == "") {
         return DEFAULT_SCOPES;
     }
@@ -406,27 +442,28 @@ func subjectOf(cfg as identity.Config, accessToken as string) {
     return subjectFrom(json.decode($res.body));
 }
 
-# membershipsOf asks which organisations the token's owner actively belongs to.
-# `membershipsFrom` decides which rows count. A failure yields no orgs instead
+# membershipsOf asks which organisations the token's owner actively belongs to,
+# and which it administers. `membershipsFrom` and `adminsFrom` decide which rows
+# count. A failure yields no orgs instead
 # of failing the login, so plain user logins never depend on this call; a
 # transient failure then shows as "you may not write under @acme".
 func membershipsOf(cfg as identity.Config, accessToken as string) {
     def h as map of string to string init jsonHeaders();
     $h["Authorization"] = "Bearer " + $accessToken;
     $h["User-Agent"] = "jennifer-registry";
-    def none as map of string to string init {};
     def res as http.Response init getRetrying($cfg, endpointFor($cfg, "memberships"), $h);
     if (not ($res.status == 200)) {
-        return $none;
+        return identity.noMemberships();
     }
-    return membershipsFrom(json.decode($res.body));
+    def doc as json.Value init json.decode($res.body);
+    return identity.Memberships{orgs: membershipsFrom($doc), admins: adminsFrom($doc)};
 }
 
 /**
  * The GitHub identity provider.
  * @return {identity.Provider} the vtable; every call takes an `identity.Config`
  */
-export func provider() {
+export func provider() as identity.Provider {
     return identity.Provider{
         name: "github",
         discover: discoverOf,

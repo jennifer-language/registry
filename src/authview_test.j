@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for authview.j. Run with:
 #
@@ -122,6 +122,7 @@ func testIssueLoginIssuesForAnIdentifiedAccount() {
         subject: ACCOUNT,
         login: "octocat",
         orgs: $orgs,
+        orgAdmins: [],
         accessToken: "gho_from_the_provider"
     };
     def out as AuthReply init issueLogin(config(), emptyDb(), $found, nowish());
@@ -139,6 +140,7 @@ func identified(accessToken as string) {
         subject: ACCOUNT,
         login: "octocat",
         orgs: $none,
+        orgAdmins: [],
         accessToken: $accessToken
     };
 }
@@ -186,7 +188,8 @@ func fakeSubject(cfg as identity.Config, accessToken as string) {
             id: $id,
             login: "alice",
             orgs: $none,
-            orgsCheckedAt: ""
+            orgsCheckedAt: "",
+            orgAdmins: []
         };
     }
     throw Error{kind: "timeout", message: "no answer"};
@@ -360,7 +363,7 @@ func testAnUnknownStateIsTerminalNotPending() {
 # --- issuing ----------------------------------------------------------------
 
 func testIssueReturnsAUsableTokenPair() {
-    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, [], 0, nowish());
     testing.assertEqual($out.status, 200);
     testing.assertTrue($out.changed);
     testing.assertEqual(json.asString($out.body, "/subject"), ACCOUNT);
@@ -383,6 +386,7 @@ func testTheLoginAnswersWithTheOrganisationsItSaw() {
         ACCOUNT,
         "alice",
         {"viverto": "42", "acme": "7"},
+        [],
         0,
         nowish());
     testing.assertEqual(json.length($out.body, "/orgs"), 2);
@@ -399,13 +403,13 @@ func testTheOrganisationListNamesLoginsNotIds() {
 
 func testAnAccountInNoOrganisationsGetsAnEmptyList() {
     # present and empty, so a client can tell it from a registry that omits it
-    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, [], 0, nowish());
     testing.assertTrue(json.has($out.body, "/orgs"));
     testing.assertEqual(json.length($out.body, "/orgs"), 0);
 }
 
 func testIssueRecordsTheRefreshTokenByFingerprintOnly() {
-    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, [], 0, nowish());
     def given as string init json.asString($out.body, "/refreshToken");
     testing.assertTrue(store.hasRefresh($out.db, token.fingerprint($given)));
     # the credential itself must not be what is written down
@@ -417,9 +421,16 @@ func testIssuePurgesExpiredRefreshTokens() {
     $db = store.putRefresh(
         $db,
         "deadbeef",
-        store.Refresh{subject: "999", login: "old", expiresAt: 1, orgs: {}, orgsCheckedAt: 0});
+        store.Refresh{
+            subject: "999",
+            login: "old",
+            expiresAt: 1,
+            orgs: {},
+            orgsCheckedAt: 0,
+            orgAdmins: []
+        });
     testing.assertTrue(store.hasRefresh($db, "deadbeef"));
-    def out as AuthReply init issue(config(), $db, ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), $db, ACCOUNT, "alice", {}, [], 0, nowish());
     testing.assertFalse(store.hasRefresh($out.db, "deadbeef"));
 }
 
@@ -427,7 +438,7 @@ func testIssuePurgesExpiredRefreshTokens() {
 
 # loggedIn issues a pair and returns the refresh token from it.
 func loggedIn(db as flatdb.DB) {
-    return issue(config(), $db, ACCOUNT, "alice", {}, nowish(), nowish());
+    return issue(config(), $db, ACCOUNT, "alice", {}, [], nowish(), nowish());
 }
 
 func refreshBody(token as string) {
@@ -502,7 +513,8 @@ func testAnExpiredRefreshTokenIs401AndIsDropped() {
         login: "alice",
         expiresAt: 1,
         orgs: {},
-        orgsCheckedAt: 0
+        orgsCheckedAt: 0,
+        orgAdmins: []
     };
     $db = store.putRefresh($db, token.fingerprint($token), $expired);
     def out as AuthReply init refresh(config(), $db, refreshBody($token), nowish(), GRANT_VALID);
@@ -572,6 +584,7 @@ func testAgedOrganisationMembershipsEndTheRefreshChain() {
         ACCOUNT,
         "alice",
         {"acme": "7"},
+        [],
         $start,
         $start);
     def given as string init json.asString($member.body, "/refreshToken");
@@ -596,7 +609,15 @@ func testAgedOrganisationMembershipsEndTheRefreshChain() {
 
 func testTheMembershipWindowLeavesLoginsWithoutOrganisationsAlone() {
     def start as int init nowish();
-    def plain as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, $start, $start);
+    def plain as AuthReply init issue(
+        config(),
+        emptyDb(),
+        ACCOUNT,
+        "alice",
+        {},
+        [],
+        $start,
+        $start);
     def given as string init json.asString($plain.body, "/refreshToken");
     def out as AuthReply init refresh(
         config(),
@@ -609,7 +630,7 @@ func testTheMembershipWindowLeavesLoginsWithoutOrganisationsAlone() {
 
 func testANumericSubjectAlsoAnswersAsAccountId() {
     # `accountId` stays for clients that read a number; it never merges spellings
-    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, [], 0, nowish());
     testing.assertEqual(json.asInt($out.body, "/accountId"), 1234567);
     testing.assertEqual(numericId("1234567"), 1234567);
     for (def bad in ["07", "+7", "-7", "0", "", "7a", "a1b2-uuid"]) {
@@ -620,7 +641,7 @@ func testANumericSubjectAlsoAnswersAsAccountId() {
 func testAnOpaqueSubjectLogsIn() {
     # 8.1: an OIDC `sub` such as a UUID is stored as it is, without `accountId`
     def uuid as string init "4f1c2a9e-7b1d-4c55-9a7e-2f0d8c3b6a11";
-    def out as AuthReply init issue(config(), emptyDb(), $uuid, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), $uuid, "alice", {}, [], 0, nowish());
     testing.assertEqual(json.asString($out.body, "/subject"), $uuid);
     testing.assertFalse(json.has($out.body, "/accountId"));
     def who as token.Identity init token.verify(
@@ -649,6 +670,7 @@ func testTheRefusalMessagesCountWholeDays() {
         ACCOUNT,
         "alice",
         {"acme": "7"},
+        [],
         $start,
         $start);
     def given as string init json.asString($first.body, "/refreshToken");
@@ -665,6 +687,7 @@ func testTheRefusalMessagesCountWholeDays() {
         ACCOUNT,
         "alice",
         {"acme": "7"},
+        [],
         $start,
         $start);
     def next as string init json.asString($again.body, "/refreshToken");
@@ -678,7 +701,7 @@ func testTheRefusalMessagesCountWholeDays() {
 }
 
 func testTheBearerSchemeIsCaseInsensitive() {
-    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, 0, nowish());
+    def out as AuthReply init issue(config(), emptyDb(), ACCOUNT, "alice", {}, [], 0, nowish());
     def bearer as string init json.asString($out.body, "/token");
     testing.assertEqual(authenticate(config(), "bearer " + $bearer).subject, ACCOUNT);
     testing.assertEqual(authenticate(config(), "BEARER " + $bearer).subject, ACCOUNT);
@@ -691,6 +714,7 @@ func throwsOnAForeignProvidersToken() {
         ACCOUNT,
         "alice",
         {},
+        [],
         0,
         TOKEN_TTL,
         nowish());
@@ -700,4 +724,45 @@ func throwsOnAForeignProvidersToken() {
 func testATokenFromAnotherProviderDoesNotAuthenticate() {
     # same key, same subject id, another identity provider: not this account
     testing.assertThrows("throwsOnAForeignProvidersToken", "value");
+}
+
+func testLoginsCannotGrowTheRefreshTableWithoutBound() {
+    # H5: every login kept a refresh token, so a login loop grew the store
+    def db as flatdb.DB init emptyDb();
+    for (def i in 0..store.MAX_REFRESH + 8) {
+        $db = issue(config(), $db, ACCOUNT, "alice", {}, [], 0, nowish() + $i).db;
+    }
+    testing.assertEqual(store.countRefresh($db, ACCOUNT), store.MAX_REFRESH);
+    # the newest still refreshes
+    def last as AuthReply init issue(config(), $db, ACCOUNT, "alice", {}, [], 0, nowish() + 100);
+    testing.assertEqual(store.countRefresh($last.db, ACCOUNT), store.MAX_REFRESH);
+}
+
+func testTheOrganisationsAdministeredRideTheTokens() {
+    def out as AuthReply init issue(
+        config(),
+        emptyDb(),
+        ACCOUNT,
+        "alice",
+        {"acme": "7"},
+        ["7"],
+        nowish(),
+        nowish());
+    def who as token.Identity init token.verify(
+        config().signingKey,
+        config().providerConfig.name,
+        json.asString($out.body, "/token"));
+    testing.assertEqual($who.orgAdmins[0], "7");
+    def given as string init json.asString($out.body, "/refreshToken");
+    def again as AuthReply init refresh(
+        config(),
+        $out.db,
+        refreshBody($given),
+        nowish(),
+        GRANT_VALID);
+    def renewed as token.Identity init token.verify(
+        config().signingKey,
+        config().providerConfig.name,
+        json.asString($again.body, "/token"));
+    testing.assertEqual($renewed.orgAdmins[0], "7");
 }

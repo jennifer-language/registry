@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for certs.j. Run with:
 #
@@ -127,6 +127,25 @@ func testTheKeyIsNotWorldReadable() {
     fs.removeAll($dir);
 }
 
+func testTheAccountKeyIsWrittenAsASecret() {
+    # restricted before it holds the key, not after (`writeSecret`)
+    def dir as string init fs.makeTempDir("", "jvc-certs");
+    def cfg as config.Tls init tls();
+    $cfg.certDir = $dir + "/tls";
+    def key as bytes init accountKey($cfg);
+    testing.assertEqual(fs.stat(accountKeyPath($cfg)).mode, 0o600);
+    # stored, so the next call reads the same key
+    testing.assertEqual(accountKey($cfg), $key);
+    # a file left world-readable is restricted before it is filled
+    def loose as string init $dir + "/loose.key";
+    fs.writeString($loose, "old");
+    fs.chmod($loose, 0o644);
+    writeSecret($loose, "KEYPEM");
+    testing.assertEqual(fs.stat($loose).mode, 0o600);
+    testing.assertEqual(fs.readString($loose), "KEYPEM");
+    fs.removeAll($dir);
+}
+
 func testNothingStoredReadsAsAbsent() {
     def cfg as config.Tls init tls();
     $cfg.certDir = "/no/such/certs";
@@ -210,8 +229,8 @@ func fakeCa(srv as httpd.Server) {
 }
 
 func testAnUnverifiedDomainCarriesTheReachabilityHint() {
-    # 0.26.0 returns the authorization as `invalid`, later interpreters throw an
-    # AcmeError; both must reach the operator as the same "certs" hint.
+    # an authorization that is not valid throws an AcmeError, which must reach
+    # the operator as the "certs" hint.
     def dir as string init fs.makeTempDir("", "jvc-certs");
     def cfg as config.Tls init tls();
     $cfg.challengeDir = $dir + "/challenge";

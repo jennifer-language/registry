@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * TLS certificates from Let's Encrypt, stored under the data directory.
@@ -83,7 +83,7 @@ func safeName(domain as string) {
  * @param domain {string} the certificate's primary domain
  * @return {string} the directory path
  */
-export func dirFor(tls as config.Tls, domain as string) {
+export func dirFor(tls as config.Tls, domain as string) as string {
     return $tls.certDir + "/" + safeName($domain);
 }
 
@@ -93,7 +93,7 @@ export func dirFor(tls as config.Tls, domain as string) {
  * @param domain {string} the primary domain
  * @return {list of string} the cert, key, and issue-time paths, in that order
  */
-export func pathsFor(tls as config.Tls, domain as string) {
+export func pathsFor(tls as config.Tls, domain as string) as list of string {
     def base as string init dirFor($tls, $domain);
     return [$base + "/cert.pem", $base + "/key.pem", $base + "/issued"];
 }
@@ -104,7 +104,7 @@ export func pathsFor(tls as config.Tls, domain as string) {
  * @param tls {config.Tls} the TLS configuration
  * @return {string} the account key path
  */
-export func accountKeyPath(tls as config.Tls) {
+export func accountKeyPath(tls as config.Tls) as string {
     return $tls.certDir + "/account.key";
 }
 
@@ -134,7 +134,7 @@ func safeToken(token as string) {
  * @param token {string} the challenge token
  * @return {string} the file to write the key authorization into
  */
-export func challengePath(tls as config.Tls, token as string) {
+export func challengePath(tls as config.Tls, token as string) as string {
     return $tls.challengeDir + "/" + safeToken($token);
 }
 
@@ -144,7 +144,7 @@ export func challengePath(tls as config.Tls, token as string) {
  * @param domain {string} the primary domain
  * @return {int} Unix seconds, or 0
  */
-export func issuedAt(tls as config.Tls, domain as string) {
+export func issuedAt(tls as config.Tls, domain as string) as int {
     def paths as list of string init pathsFor($tls, $domain);
     if (not fs.exists($paths[2])) {
         return 0;
@@ -165,7 +165,7 @@ export func issuedAt(tls as config.Tls, domain as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {bool} true when a certificate should be obtained
  */
-export func dueForRenewal(tls as config.Tls, issued as int, now as int) {
+export func dueForRenewal(tls as config.Tls, issued as int, now as int) as bool {
     if ($issued <= 0) {
         return true;
     }
@@ -188,7 +188,7 @@ export func dueForRenewal(tls as config.Tls, issued as int, now as int) {
  * @return {Bundle} the stored certificate and key
  * @throws {Error} when the files are not there
  */
-export func load(tls as config.Tls, domain as string) {
+export func load(tls as config.Tls, domain as string) as Bundle {
     def paths as list of string init pathsFor($tls, $domain);
     return Bundle{
         cert: fs.readString($paths[0]),
@@ -203,7 +203,7 @@ export func load(tls as config.Tls, domain as string) {
  * @param domain {string} the primary domain
  * @return {bool} true when both the certificate and the key are present
  */
-export func hasBundle(tls as config.Tls, domain as string) {
+export func hasBundle(tls as config.Tls, domain as string) as bool {
     def paths as list of string init pathsFor($tls, $domain);
     return fs.exists($paths[0]) and fs.exists($paths[1]);
 }
@@ -221,17 +221,19 @@ export func hasBundle(tls as config.Tls, domain as string) {
  * @param key {string} the PEM private key
  * @param now {int} the issue time (Unix seconds)
  */
-export func save(tls as config.Tls, domain as string, cert as string, key as string, now as int) {
+export func save(
+    tls as config.Tls,
+    domain as string,
+    cert as string,
+    key as string,
+    now as int) as null {
     def paths as list of string init pathsFor($tls, $domain);
     fs.mkdirAll(dirFor($tls, $domain));
     def staged as list of string init [];
     for (def p in $paths) {
         $staged[] = $p + ".tmp";
     }
-    # Create empty, restrict, then fill: `writeString` keeps an existing mode.
-    fs.writeString($staged[1], "");
-    fs.chmod($staged[1], 0o600);
-    fs.writeString($staged[1], $key);
+    writeSecret($staged[1], $key);
     fs.writeString($staged[0], $cert);
     fs.writeString($staged[2], convert.toString($now));
     # `fs.rename` refuses an existing destination.
@@ -241,7 +243,22 @@ export func save(tls as config.Tls, domain as string, cert as string, key as str
         }
         fs.rename($staged[$i], $paths[$i]);
     }
-    return null;
+    return;
+}
+
+/**
+ * Write a private key so that it is never readable by anyone but the owner:
+ * the file is created empty, set to `0600`, and only then filled
+ * (`fs.writeString` keeps an existing file's mode). Written and restricted the
+ * other way round, the key would sit at the umask's mode until the `chmod`.
+ * @param path {string} the file to write
+ * @param text {string} the PEM key
+ */
+export func writeSecret(path as string, text as string) as null {
+    fs.writeString($path, "");
+    fs.chmod($path, 0o600);
+    fs.writeString($path, $text);
+    return;
 }
 
 # accountKey loads the deployment's ACME account key, generating and storing one
@@ -253,8 +270,7 @@ func accountKey(tls as config.Tls) {
     }
     fs.mkdirAll($tls.certDir);
     def key as bytes init crypto.keypair("p256").private;
-    fs.writeString($path, encoding.decode("utf-8", $key));
-    fs.chmod($path, 0o600);
+    writeSecret($path, encoding.decode("utf-8", $key));
     return $key;
 }
 
@@ -272,32 +288,21 @@ func settle(client as acme.Client, tls as config.Tls, authzUrl as string) {
     fs.mkdirAll($tls.challengeDir);
     fs.writeString(challengePath($tls, $ch.token), $answer);
     acme.accept($client, $ch.url);
-    # Interpreters from 0.27.0 on throw an AcmeError (status 0, the failed
-    # challenge's problem in `detail`) for an authorization that settles other
-    # than `valid`, or stays pending; 0.26.0 returns it as `invalid`. Both become
-    # the same hint. An AcmeError carrying an HTTP status is the CA refusing a
-    # request, and anything else is the transport's; those pass on unchanged.
-    def status as string init "";
-    def detail as string init "";
+    # `acme.pollAuthorization` returns only a `valid` authorization. It throws
+    # an AcmeError (status 0, the failed challenge's problem in `detail`) for
+    # one that settles otherwise, or stays pending; that becomes the hint. An
+    # AcmeError carrying an HTTP status is the CA refusing a request, and
+    # anything else is the transport's; those pass on unchanged.
     try {
-        def settled as acme.Authorization init acme.pollAuthorization(
-            $client,
-            $authzUrl,
-            POLL_INTERVAL_MS,
-            POLL_TRIES);
-        $status = $settled.status;
+        acme.pollAuthorization($client, $authzUrl, POLL_INTERVAL_MS, POLL_TRIES);
     } catch (err) {
+        removeChallenge($tls, $ch.token);
         if (not ($err.kind == "acme") or not ($err.status == 0)) {
-            removeChallenge($tls, $ch.token);
             throw $err;
         }
-        $status = "not validated";
-        $detail = $err.detail;
+        throw unverified($authz.domain, "not validated", $err.detail);
     }
     removeChallenge($tls, $ch.token);
-    if (not ($status == "valid")) {
-        throw unverified($authz.domain, $status, $detail);
-    }
     return null;
 }
 
@@ -341,7 +346,7 @@ func unverified(domain as string, status as string, detail as string) {
  * @throws {Error} when the CA refuses, a domain cannot be verified, or a file
  *     cannot be written
  */
-export func obtain(tls as config.Tls, now as int) {
+export func obtain(tls as config.Tls, now as int) as Bundle {
     def client as acme.Client init acme.connect($tls.directory, accountKey($tls));
     $client = acme.register($client, $tls.email);
     def order as acme.Order init acme.order($client, $tls.domains);
@@ -373,7 +378,7 @@ export func obtain(tls as config.Tls, now as int) {
  * @return {Bundle} the certificate to serve
  * @throws {Error} when there is no usable certificate and one cannot be obtained
  */
-export func ensure(tls as config.Tls, now as int) {
+export func ensure(tls as config.Tls, now as int) as Bundle {
     def domain as string init $tls.domains[0];
     def have as bool init hasBundle($tls, $domain);
     if ($have and not dueForRenewal($tls, issuedAt($tls, $domain), $now)) {

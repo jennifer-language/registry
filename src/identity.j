@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The identity-provider interface (specification 12.2): the caller's stable
@@ -59,14 +59,39 @@ export def struct Config {
  *     empty from a provider's `subject`, filled from the bearer token (8.7)
  * @field orgsCheckedAt {string} when `orgs` was read (Unix seconds as text); ""
  *     when not known
+ * @field orgAdmins {list of string} the provider ids of the organisations in
+ *     `orgs` the account administers (8.7), read with them; empty from a
+ *     provider's `subject`, filled from the bearer token
  */
 export def struct Subject {
     provider as string,
     id as string,
     login as string,
     orgs as map of string to string,
-    orgsCheckedAt as string
+    orgsCheckedAt as string,
+    orgAdmins as list of string
 };
+
+/**
+ * What a provider reports about an account's organisations at login (8.7).
+ * @field orgs {map of string to string} folded login to provider id, for every
+ *     organisation the account is an active member of
+ * @field admins {list of string} the provider ids of those it administers
+ */
+export def struct Memberships {
+    orgs as map of string to string,
+    admins as list of string
+};
+
+/**
+ * No organisations: what a provider without organisation support reports.
+ * @return {Memberships} empty
+ */
+export func noMemberships() as Memberships {
+    def orgs as map of string to string init {};
+    def admins as list of string init [];
+    return Memberships{orgs: $orgs, admins: $admins};
+}
 
 /**
  * A device authorization, as issued.
@@ -103,7 +128,7 @@ export def struct Poll {
  * @param s {string} the candidate
  * @return {bool} true when it can be stored and compared as a subject
  */
-export func isSubject(s as string) {
+export func isSubject(s as string) as bool {
     if (len($s) == 0 or len($s) > 255) {
         return false;
     }
@@ -125,7 +150,7 @@ export func isSubject(s as string) {
  * @param s {string} the candidate
  * @return {string} the complaint, or ""
  */
-export func subjectProblem(provider as string, s as string) {
+export func subjectProblem(provider as string, s as string) as string {
     if (not isSubject($s)) {
         return "not a subject id: " + $s;
     }
@@ -169,7 +194,7 @@ export def const REJECTED as string init "rejected";
  * @param status {int} the provider's HTTP status
  * @return {string} `REJECTED` for 401, `identity` otherwise
  */
-export func rejectionKind(status as int) {
+export func rejectionKind(status as int) as string {
     if ($status == 401) {
         return REJECTED;
     }
@@ -196,9 +221,10 @@ export func rejectionKind(status as int) {
  *     swap an authorization code (PKCE) for a provider token; throws on refusal
  * @field scopes {func} `func(Config) -> string`: the space-separated scopes a
  *     login requests, advertised as `auth.scopes` under `authcode`
- * @field memberships {func} `func(Config, accessToken) -> map of string to string`:
- *     the organisations this token's owner is an active member of, as folded
- *     login -> id. Asked once, at login (8.7).
+ * @field memberships {func} `func(Config, accessToken) -> Memberships`: the
+ *     organisations this token's owner is an active member of, as folded
+ *     login -> id, and the ids of those it administers. Asked once, at login
+ *     (8.7).
  * @field subject {func} `func(Config, accessToken) -> Subject`: who this token is;
  *     throws kind `REJECTED` when the provider answers 401
  */
@@ -241,7 +267,7 @@ export def const STATE_FAILED as string init "failed";
  * @param code {string} the provider's `error` field ("" when the exchange succeeded)
  * @return {string} one of the STATE_ constants
  */
-export func pollState(code as string) {
+export func pollState(code as string) as string {
     match ($code) {
         when "" { return STATE_OK; }
         when "authorization_pending" { return STATE_PENDING; }
@@ -261,7 +287,7 @@ export func pollState(code as string) {
  * @param path {string} the path, beginning with "/"
  * @return {string} the absolute URL
  */
-export func endpoint(baseUrl as string, fallback as string, path as string) {
+export func endpoint(baseUrl as string, fallback as string, path as string) as string {
     def base as string init strings.trim($baseUrl);
     if ($base == "") {
         $base = $fallback;
