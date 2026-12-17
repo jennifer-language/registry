@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for deckcatalog.j: the store-to-catalog adapter and the
 # server's resolution over it. Run with:
@@ -231,5 +231,57 @@ func testTheGraphAResolutionMayReachIsBounded() {
     }
     def g as GraphResult init resolveGraph($db, {"@t/c0": "*"});
     testing.assertFalse($g.ok);
-    testing.assertContains($g.error, "more than");
+    testing.assertTrue($g.limited);
+    testing.assertContains($g.error, "limit of 256");
+}
+
+# fanned is a store where @t/app has two versions: 2.0.0 requires @t/new, and
+# 1.0.0 requires `wide` other decks, each published.
+func fanned(wide as int) {
+    def db as flatdb.DB init emptyDb();
+    def none as map of string to string init {};
+    def old as map of string to string init {};
+    for (def i in 0..$wide) {
+        def name as string init "@t/old" + convert.toString($i);
+        $old[$name] = "*";
+        $db = store.putVersion($db, $name, "", ver("1.0.0", $none));
+    }
+    $db = store.putVersion($db, "@t/app", "", ver("1.0.0", $old));
+    $db = store.putVersion($db, "@t/app", "", ver("2.0.0", {"@t/new": "*"}));
+    $db = store.putVersion($db, "@t/new", "", ver("1.0.0", $none));
+    return $db;
+}
+
+func testOnlyDecksTheChosenVersionsNeedAreCounted() {
+    # M8: an old version's requirements are never read, so they do not count
+    def g as GraphResult init resolveGraph(fanned(MAX_GRAPH_DECKS + 10), {"@t/app": "*"});
+    testing.assertTrue($g.ok);
+    testing.assertEqual(len($g.resolved), 2);
+    testing.assertFalse($g.limited);
+}
+
+func testAReachedCapIsMarkedApartFromAnUnsatisfiableGraph() {
+    # M8: the old version is the one chosen here, so its 300 decks are needed
+    def g as GraphResult init resolveGraph(fanned(300), {"@t/app": "^1.0.0"});
+    testing.assertFalse($g.ok);
+    testing.assertTrue($g.limited);
+    testing.assertContains($g.error, "limit");
+    def u as GraphResult init resolveGraph(fanned(3), {"@t/app": "^3.0.0"});
+    testing.assertFalse($u.ok);
+    testing.assertFalse($u.limited);
+    # the work bound: old versions reaching past MAX_GRAPH_READ decks
+    testing.assertTrue(resolveGraph(fanned(MAX_GRAPH_READ + 1), {"@t/app": "*"}).limited);
+}
+
+func testDecksThatAreNotFoundCountToo() {
+    # M8: jvc counts a deck once it is asked for, found or not
+    def db as flatdb.DB init emptyDb();
+    def ghosts as map of string to string init {};
+    for (def i in 0..(MAX_GRAPH_DECKS + 1)) {
+        $ghosts["@t/ghost" + convert.toString($i)] = "*";
+    }
+    $db = store.putVersion($db, "@t/app", "", ver("1.0.0", $ghosts));
+    def g as GraphResult init resolveGraph($db, {"@t/app": "*"});
+    testing.assertFalse($g.ok);
+    testing.assertTrue($g.limited);
 }

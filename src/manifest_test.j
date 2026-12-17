@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for manifest.j. Run with:
 #
@@ -10,6 +10,7 @@
 # install.
 
 use testing;
+use strings;
 
 func full() {
     # the specification's appendix, verbatim, plus a license
@@ -468,4 +469,145 @@ jennifer = ">=0.25.0 <0.26.0"
 othervm = "^1.2"
 '));
     testing.assertTrue($other.ok);
+}
+
+func testFieldsPastWhatAClientReadsAreRefused() {
+    # H5: jvc refuses a record holding a field over 256 characters
+    def longPre as string init strings.replicate("a", MAX_FIELD);
+    def m as Manifest init parse('[package]
+name = "@acme/x"
+version = "1.0.0-' + $longPre + '"
+');
+    testing.assertFalse($m.ok);
+    testing.assertContains($m.error, "longer than");
+    def c as Manifest init parse('[package]
+name = "@acme/x"
+version = "1.0.0"
+
+[decks]
+"@acme/y" = "' + strings.replicate(">=1.0.0 ", 40) + '"
+');
+    testing.assertFalse($c.ok);
+    testing.assertContains($c.error, "longer than");
+}
+
+func deepToml() {
+    # 40 nested tables in one inline value, past MAX_DEPTH
+    return parseAs(
+        "deck.toml",
+        '[package]
+name = "@acme/x"
+version = "1.0.0"
+deep = ' + strings.replicate("[", 40) + strings.replicate("]", 40) + '
+');
+}
+
+func deepJson() {
+    return parseAs(
+        "deck.json",
+        '{"package": {"name": "@acme/x", "version": "1.0.0"}, "deep": ' +
+            strings.replicate("[", 40) + strings.replicate("]", 40) + '}');
+}
+
+func deepYaml() {
+    return parseAs(
+        "deck.yaml",
+        'package:
+  name: "@acme/x"
+  version: "1.0.0"
+deep: ' + strings.replicate("[", 40) + strings.replicate("]", 40) + '
+');
+}
+
+func wideToml() {
+    # more values than MAX_NODES, each shallow
+    return parseAs(
+        "deck.toml",
+        '[package]
+name = "@acme/x"
+version = "1.0.0"
+many = [' + strings.replicate("1,", 100001) + '1]
+');
+}
+
+func testAManifestPastTheClientsDecodeCapsIsALimit() {
+    # M2: decoded under jvc's caps, and the cap is kind "limit", not invalid text
+    testing.assertThrows("deepToml", "limit");
+    testing.assertThrows("deepJson", "limit");
+    testing.assertThrows("deepYaml", "limit");
+    testing.assertThrows("wideToml", "limit");
+    # within the caps it parses
+    testing.assertTrue(parseAs(
+        "deck.toml",
+        '[package]
+name = "@acme/x"
+version = "1.0.0"
+ok = ' + strings.replicate("[", 20) + strings.replicate("]", 20) + '
+').ok);
+}
+
+func testPaddedValuesAreRefusedNotTrimmed() {
+    # M5: recorded exactly as spelled (2.3), so padding is an error
+    for (def v in [" 1.0.0", "1.0.0 ", "1.0.0\n", "\t1.0.0", " 1.0.0", "1.0.0 "]) {
+        def m as Manifest init parse('[package]
+name = "@acme/x"
+version = "' + strings.replace($v, "\n", "\\n") + '"
+');
+        testing.assertFalse($m.ok);
+        testing.assertContains($m.error, "`version`");
+        testing.assertContains($m.error, "whitespace");
+    }
+    def n as Manifest init parse('[package]
+name = " @acme/x"
+version = "1.0.0"
+');
+    testing.assertFalse($n.ok);
+    testing.assertContains($n.error, "`name`");
+    def c as Manifest init parse(withBody('[decks]
+"@acme/y" = "^1.0 "
+'));
+    testing.assertFalse($c.ok);
+    testing.assertContains($c.error, "[decks] entry @acme/y");
+    def k as Manifest init parse(withBody('[decks]
+" @acme/y" = "^1.0"
+'));
+    testing.assertFalse($k.ok);
+    testing.assertContains($k.error, "whitespace");
+    def e as Manifest init parse(withBody('[engines]
+jennifer = " >=0.29.0"
+'));
+    testing.assertFalse($e.ok);
+    testing.assertContains($e.error, "[engines] entry jennifer");
+    # unpadded, the same values are recorded as spelled
+    def good as Manifest init parse(withBody('[decks]
+"@acme/y" = "^1.0"
+[engines]
+jennifer = ">=0.29.0"
+'));
+    testing.assertTrue($good.ok);
+    testing.assertEqual($good.requires["@acme/y"], "^1.0");
+    testing.assertEqual($good.engines["jennifer"], ">=0.29.0");
+}
+
+func testPackageFieldsAtTheTopLevelAreRefused() {
+    # jvc refuses every one of these at the top level; the registry refuses the same
+    for (def field in ["name", "version", "capabilities", "urls", "authors", "bin", "bin-dir"]) {
+        def value as string init '"x"';
+        if ($field == "capabilities" or $field == "authors") {
+            $value = '["net"]';
+        } elseif ($field == "urls") {
+            $value = '{homepage = "https://x.example"}';
+        }
+        def m as Manifest init parse($field + ' = ' + $value +
+            '
+[package]
+name = "@acme/x"
+version = "1.0.0"
+');
+        testing.assertFalse($m.ok);
+        testing.assertContains($m.error, "belong in [package]");
+    }
+    def j as Manifest init parseAs("deck.json", '{"name": "@acme/x", "version": "1.0.0"}');
+    testing.assertFalse($j.ok);
+    testing.assertContains($j.error, "belong in [package]");
 }
