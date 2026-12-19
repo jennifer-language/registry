@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * `POST /publish`, as pure data (specification 7).
@@ -33,6 +33,7 @@ use json;
 use strings;
 use convert;
 use maps;
+use encoding;
 import "flatdb.j" as flatdb;
 import "./store.j" as store;
 import "./scope.j" as scope;
@@ -112,6 +113,17 @@ func refuse(db as flatdb.DB, status as int, reason as string) {
     };
 }
 
+/** The refusal's `reason` when a size or count cap would be passed. */
+export def const LIMIT_REASON as string init "limit";
+
+# refuseLimit is `refuse` for a cap the publish would pass (kind "limit"),
+# marked with `LIMIT_REASON` so a client never reads the message for it.
+func refuseLimit(db as flatdb.DB, status as int, reason as string) {
+    def out as PublishReply init refuse($db, $status, $reason);
+    $out.body = json.set($out.body, "/reason", LIMIT_REASON);
+    return $out;
+}
+
 /**
  * Validate a `Source` before anything is decided from it.
  *
@@ -120,7 +132,7 @@ func refuse(db as flatdb.DB, status as int, reason as string) {
  * @param src {Source} the forge's output
  * @return {string} "" when usable, or the complaint
  */
-export func checkSource(src as Source) {
+export func checkSource(src as Source) as string {
     if (strings.trim($src.repository) == "") {
         return "missing `repository`";
     }
@@ -154,7 +166,7 @@ export func checkSource(src as Source) {
  * @param commit {string} the commit it resolved to
  * @return {string} the message for a 400
  */
-export func missingManifest(tag as string, commit as string) {
+export func missingManifest(tag as string, commit as string) as string {
     return "no deck manifest found at " + $tag + " (commit " + $commit[..12] +
         "); looked for " + strings.join(manifest.FILENAMES, ", ");
 }
@@ -181,7 +193,10 @@ export def struct ManifestFile {
  *     forge returned at the commit
  * @return {ManifestFile} the manifest, or `problem` set
  */
-export func chooseManifest(tag as string, commit as string, found as map of string to string) {
+export func chooseManifest(
+    tag as string,
+    commit as string,
+    found as map of string to string) as ManifestFile {
     def names as list of string init [];
     for (def name in manifest.FILENAMES) {
         if (maps.has($found, $name)) {
@@ -204,7 +219,7 @@ export func chooseManifest(tag as string, commit as string, found as map of stri
  * @param found {list of string} the manifests the commit holds
  * @return {string} the message for a 400
  */
-export func multipleManifests(tag as string, found as list of string) {
+export func multipleManifests(tag as string, found as list of string) as string {
     return "more than one deck manifest at " + $tag + " (" + strings.join($found, ", ") +
         "); keep exactly one";
 }
@@ -216,7 +231,7 @@ export func multipleManifests(tag as string, found as list of string) {
  * @param tag {string} the tag
  * @return {string} the message for a 400
  */
-export func missingTag(repository as string, tag as string) {
+export func missingTag(repository as string, tag as string) as string {
     return "the tag " + $tag + " was not found in " + $repository +
         "; push it there first (git push <remote> " + $tag + ")";
 }
@@ -229,7 +244,8 @@ export func missingTag(repository as string, tag as string) {
  * @field retryAfter {int} seconds for a `Retry-After` header, 0 for none
  * @field reason {string} what a client may act on, sent as the reply's
  *     `reason`: `ABSENT_REASON` when the forge has no such repository or tag
- *     (the publisher may be publishing from the wrong remote), else ""
+ *     (the publisher may be publishing from the wrong remote), `LIMIT_REASON`
+ *     for a file past a size cap, else ""
  * @field credentialRefused {bool} the forge refused the registry's own token:
  *     the operator's to fix, logged as `forge credential refused`
  */
@@ -253,8 +269,9 @@ export def const HOST_REASON as string init "host";
 /**
  * The answer to a publish whose forge reads threw. Pure.
  *
- * Not there (`absent`), or a manifest that is missing or doubled, is the
- * publisher's to fix (5.7: 400). A forge that failed is a 503; one that is
+ * Not there (`absent`), a manifest that is missing or doubled, a tag that does
+ * not end at a commit (`forge.NOT_COMMIT`), or a file past a size cap ("limit")
+ * is the publisher's to fix (5.7: 400). A forge that failed is a 503; one that is
  * rate-limiting the registry is a 503 with the forge's wait as `Retry-After`,
  * and, when the registry reads anonymously, says that a forge token raises the
  * limit (GitHub allows 60 anonymous requests an hour, and a publish makes
@@ -274,7 +291,7 @@ export func sourceRefusal(
     repository as string,
     tag as string,
     e as forge.ForgeError,
-    hasToken as bool) {
+    hasToken as bool) as SourceRefusal {
     def out as SourceRefusal init SourceRefusal{
         status: 503,
         why: "",
@@ -282,13 +299,18 @@ export func sourceRefusal(
         reason: "",
         credentialRefused: false
     };
-    if ($e.kind == forge.ABSENT or $e.kind == "manifest") {
+    if ($e.kind == forge.ABSENT or $e.kind == "manifest" or $e.kind == forge.NOT_COMMIT or
+        $e.kind == "limit") {
         $out.status = 400;
         $out.why = $e.message;
         if ($e.kind == forge.ABSENT) {
             $out.reason = ABSENT_REASON;
         }
-        if (strings.startsWith($out.why, "could not resolve the tag")) {
+        if ($e.kind == "limit") {
+            $out.reason = LIMIT_REASON;
+        }
+        # Worded by the step the forge adapter reports, never by the message.
+        if ($e.kind == forge.ABSENT and $e.step == forge.TAG_UNRESOLVED) {
             $out.why = missingTag($repository, $tag);
         }
         return $out;
@@ -340,7 +362,7 @@ func saidPart(said as string, lead as string) {
  * @param manifestText {string} its bytes at the commit
  * @return {string} the path, such as `src/routeros.j`, or ""
  */
-export func entryPathFor(manifestName as string, manifestText as string) {
+export func entryPathFor(manifestName as string, manifestText as string) as string {
     def m as manifest.Manifest init manifest.parseAs($manifestName, $manifestText);
     if (not $m.ok or not deckname.isValid($m.name)) {
         return "";
@@ -354,7 +376,7 @@ export func entryPathFor(manifestName as string, manifestText as string) {
  * @param manifestText {string} its bytes at the commit
  * @return {string} the deck name, or ""
  */
-export func deckNameOf(manifestName as string, manifestText as string) {
+export func deckNameOf(manifestName as string, manifestText as string) as string {
     def m as manifest.Manifest init manifest.parseAs($manifestName, $manifestText);
     if (not $m.ok) {
         return "";
@@ -370,7 +392,7 @@ export func deckNameOf(manifestName as string, manifestText as string) {
  * @param m {manifest.Manifest} the parsed manifest, already `ok`
  * @return {string} "" when they agree, or the complaint
  */
-export func versionProblem(src as Source, m as manifest.Manifest) {
+export func versionProblem(src as Source, m as manifest.Manifest) as string {
     def tagged as string init $src.tag;
     if (strings.startsWith($tagged, "v")) {
         $tagged = $tagged[1..len($tagged)];
@@ -389,7 +411,7 @@ export func versionProblem(src as Source, m as manifest.Manifest) {
  * @param src {Source} the forge's output
  * @return {string} "" when it does, or the complaint
  */
-export func entryProblem(src as Source) {
+export func entryProblem(src as Source) as string {
     if (not $src.entryPresent) {
         return "the tree at " + $src.commit + " has no " +
             entryPathFor($src.manifestName, $src.manifestText) +
@@ -409,12 +431,74 @@ func releaseChecks(db as flatdb.DB, m as manifest.Manifest, src as Source) {
     if (alreadyPublished($db, $m)) {
         return refuse($db, 409, $m.name + "@" + $m.version + " is already published");
     }
+    def capped as string init capProblem($db, $m.name);
+    if ($capped == "") {
+        $capped = readmeProblem($src.tag, $src.readmeText);
+    }
+    if (not ($capped == "")) {
+        return refuseLimit($db, 400, $capped);
+    }
     def noEntry as string init entryProblem($src);
     if (not ($noEntry == "")) {
         return refuse($db, 400, $noEntry);
     }
     def passed as PublishReply init refuse($db, 0, "");
     return $passed;
+}
+
+/**
+ * Why one more version of `name` cannot be stored, or "": the deck holds
+ * `store.MAX_VERSIONS` already (a client refuses a longer record), or it is new
+ * and its scope holds `store.MAX_DECKS`. Pure.
+ * @param db {flatdb.DB} the store to read
+ * @param name {string} the folded deck name
+ * @return {string} the complaint, or ""
+ */
+export func capProblem(db as flatdb.DB, name as string) as string {
+    if (store.hasDeck($db, $name)) {
+        if (len(store.listVersions($db, $name)) >= store.MAX_VERSIONS) {
+            return $name + " holds " + convert.toString(store.MAX_VERSIONS) +
+                " versions, the most a deck may; publish under a new name";
+        }
+        return "";
+    }
+    def scopeName as string init deckname.scopeOf($name);
+    if (store.deckCountIn($db, $scopeName) >= store.MAX_DECKS) {
+        return "@" + $scopeName + " holds " + convert.toString(store.MAX_DECKS) +
+            " decks, the most a scope may";
+    }
+    return "";
+}
+
+/**
+ * The refusal for a README past `store.MAX_README_BYTES`. A README is rendered
+ * on every view of its deck's page, so a larger one is refused rather than
+ * stored or cut (H2). Pure.
+ * @param tag {string} the tag published
+ * @return {string} the message for a 400
+ */
+export func readmeTooLarge(tag as string) as string {
+    return "README.md at " + $tag + " is larger than " +
+        convert.toString(store.MAX_README_BYTES // 1024) + " KiB, the most a deck page shows; " +
+        "shorten it or link to the full text";
+}
+
+/**
+ * Why a README cannot be recorded, or "": larger than `store.MAX_README_BYTES`
+ * in UTF-8. Pure.
+ * @param tag {string} the tag published
+ * @param text {string} the README's text
+ * @return {string} the complaint, or ""
+ */
+export func readmeProblem(tag as string, text as string) as string {
+    # Characters are at most 4 bytes, so a short text needs no encoding.
+    if (len($text) * 4 <= store.MAX_README_BYTES) {
+        return "";
+    }
+    if (len(encoding.encode("utf-8", $text)) > store.MAX_README_BYTES) {
+        return readmeTooLarge($tag);
+    }
+    return "";
 }
 
 # storeVersion writes the version the manifest describes, pinned to the commit
@@ -453,6 +537,15 @@ func succeed(db as flatdb.DB, m as manifest.Manifest, src as Source, now as stri
     # the earlier versions before this one is written.
     def movedFrom as string init store.ownerChangeOf($db, $m.name, $src.repoId, $src.repoOwnerId);
     def out as flatdb.DB init storeVersion($db, $m, $src, $now);
+    # The record a client reads must stay readable (jvc caps a reply at 4 MiB).
+    if (store.deckRecordBytes($out, $m.name) > store.MAX_RECORD_BYTES) {
+        return refuseLimit(
+            $db,
+            400,
+            $m.name + "'s record would be larger than " +
+                convert.toString(store.MAX_RECORD_BYTES // 1024) + " KiB with " + $m.version +
+                ", more than a client reads; publish under a new name");
+    }
     def p as store.Provenance init store.Provenance{
         repoId: $src.repoId,
         repoOwnerId: $src.repoOwnerId,
@@ -505,7 +598,7 @@ func publishEvent(m as manifest.Manifest, src as Source, how as string, movedFro
  * @param m {manifest.Manifest} the parsed manifest, already `ok`
  * @return {string} "" when the publish may proceed, or the complaint
  */
-export func checkDeck(db as flatdb.DB, m as manifest.Manifest) {
+export func checkDeck(db as flatdb.DB, m as manifest.Manifest) as string {
     def scopeName as string init deckname.scopeOf($m.name);
     if (not store.hasNamespace($db, $scopeName)) {
         return "namespace @" + $scopeName + " is not registered on this registry";
@@ -529,16 +622,140 @@ export func checkDeck(db as flatdb.DB, m as manifest.Manifest) {
 }
 
 # sourceAuthorityProblem is why the forge's answer does not establish source
-# authority (7.1), or "". Only a known grant counts; an unanswered check fails.
+# authority (7.1), or "".
 func sourceAuthorityProblem(src as Source) {
-    if ($src.authority.known and $src.authority.push) {
+    return authorityProblem($src.repository, $src.authority);
+}
+
+/**
+ * Why the forge's answer does not establish source authority over a
+ * repository (7.1), or "". Only a known grant counts; an unanswered check
+ * fails. Pure.
+ * @param repository {string} the repository URL
+ * @param p {forge.Permission} what the forge said
+ * @return {string} the complaint, or ""
+ */
+export func authorityProblem(repository as string, p as forge.Permission) as string {
+    if ($p.known and $p.push) {
         return "";
     }
-    if ($src.authority.known) {
-        return "you may not publish from " + $src.repository + ": " + $src.authority.reason;
+    if ($p.known) {
+        return "you may not publish from " + $repository + ": " + $p.reason;
     }
-    return "could not establish that you may push to " + $src.repository + ": " +
-        $src.authority.reason;
+    return "could not establish that you may push to " + $repository + ": " + $p.reason;
+}
+
+/**
+ * A refusal made before any forge call (`bearerPrecheck`, `ciPrecheck`,
+ * `trustedPrecheck`): the status and why, or status 0 when the publish may
+ * go on.
+ * @field status {int} the HTTP status, 0 when nothing was refused
+ * @field why {string} the reason
+ */
+export def struct Precheck {
+    status as int,
+    why as string
+};
+
+func passed() {
+    return Precheck{status: 0, why: ""};
+}
+
+/**
+ * What a bearer-token publish must hold before the registry asks the forge
+ * anything (7, step 1): some scope on this registry, as owner, co-owner or
+ * active organisation member. Which scope the deck needs is known only from
+ * the manifest; this stops a caller with none from spending forge calls. Pure.
+ * @param db {flatdb.DB} the store to read
+ * @param who {identity.Subject} the authenticated caller
+ * @return {Precheck} 403 when the caller holds no scope
+ */
+export func bearerPrecheck(db as flatdb.DB, who as identity.Subject) as Precheck {
+    for (def name in store.listNamespaces($db)) {
+        if (scope.authorise($db, $who, $name).allowed) {
+            return passed();
+        }
+    }
+    return Precheck{
+        status: 403,
+        why: "you hold no scope on this registry, so you cannot publish; claim one first"
+    };
+}
+
+/**
+ * What a CI-token publish must hold before any forge call (7, step 1; 8.10):
+ * an unexpired token whose scope is still registered and owned. Whether it
+ * covers the deck is checked against the manifest later (`byCiToken`). Pure.
+ * @param db {flatdb.DB} the store to read
+ * @param t {citoken.Token} the token's record
+ * @param now {int} the current time (Unix seconds)
+ * @return {Precheck} 403 when the token cannot publish anything
+ */
+export func ciPrecheck(db as flatdb.DB, t as citoken.Token, now as int) as Precheck {
+    if (citoken.isExpired($t, $now)) {
+        return Precheck{status: 403, why: "this token expired on " + $t.expiresAt};
+    }
+    def scopeName as string init deckname.fold($t.scope);
+    if ($scopeName == "" or not store.hasNamespace($db, $scopeName) or
+        store.getNamespace($db, $scopeName).subject == "") {
+        return Precheck{
+            status: 403,
+            why: "this token's scope @" + $scopeName + " has no owner to publish under"
+        };
+    }
+    return passed();
+}
+
+/**
+ * What a trusted publish must hold before any forge call (8.9): the token's
+ * provider, audience and issuer this registry's (`trustpub.precheck`), a
+ * binding with standing for its repository id, and, for a tag run, the tag
+ * published. Pure.
+ * @param db {flatdb.DB} the store to read
+ * @param c {trustpub.Claims} the verified token's claims
+ * @param audience {string} the audience this registry requires
+ * @param issuer {string} the issuer required for the provider
+ * @param tag {string} the tag in the request
+ * @param now {int} the current time (Unix seconds)
+ * @return {Precheck} 403 when the token cannot publish this
+ */
+export func trustedPrecheck(
+    db as flatdb.DB,
+    c as trustpub.Claims,
+    audience as string,
+    issuer as string,
+    tag as string,
+    now as int) as Precheck {
+    def v as trustpub.Verdict init trustpub.precheck($c, $audience, $issuer);
+    if (not $v.allowed) {
+        return Precheck{status: 403, why: $v.reason};
+    }
+    if (not store.isBoundRepository($db, $c.provider, $c.repositoryId, $now)) {
+        return Precheck{
+            status: 403,
+            why: "no trusted publisher is registered for repository " + $c.repositoryId
+        };
+    }
+    if (strings.startsWith($c.ref, "refs/tags/") and not ($c.ref == "refs/tags/" + $tag)) {
+        return Precheck{
+            status: 403,
+            why: "the token is for " + $c.ref + ", not for the tag " + $tag
+        };
+    }
+    return passed();
+}
+
+/**
+ * Whose push access a CI-token publish is checked against, from the token
+ * alone (7.1, 8.10): its recorded minter, otherwise the owner of its scope
+ * (`ciPrincipal` for the scope the token is bound to). Asked before the
+ * manifest is read.
+ * @param db {flatdb.DB} the store to read
+ * @param t {citoken.Token} the token's record
+ * @return {identity.Subject} the account to check, or an empty one
+ */
+export func ciPrincipalOf(db as flatdb.DB, t as citoken.Token) as identity.Subject {
+    return principalIn($db, $t, deckname.fold($t.scope));
 }
 
 /**
@@ -553,7 +770,15 @@ func sourceAuthorityProblem(src as Source) {
  * @param deckName {string} the deck the manifest names
  * @return {identity.Subject} the account to check, or an empty one
  */
-export func ciPrincipal(db as flatdb.DB, t as citoken.Token, deckName as string) {
+export func ciPrincipal(
+    db as flatdb.DB,
+    t as citoken.Token,
+    deckName as string) as identity.Subject {
+    return principalIn($db, $t, deckname.scopeOf(deckname.fold($deckName)));
+}
+
+# principalIn is `ciPrincipal` for a scope already known.
+func principalIn(db as flatdb.DB, t as citoken.Token, scopeName as string) {
     def none as map of string to string init {};
     if (not ($t.subject == "")) {
         return identity.Subject{
@@ -561,23 +786,38 @@ export func ciPrincipal(db as flatdb.DB, t as citoken.Token, deckName as string)
             id: $t.subject,
             login: "",
             orgs: $none,
-            orgsCheckedAt: ""
+            orgsCheckedAt: "",
+            orgAdmins: []
         };
     }
-    def scopeName as string init deckname.scopeOf(deckname.fold($deckName));
     if ($scopeName == "" or not store.hasNamespace($db, $scopeName)) {
-        return identity.Subject{provider: "", id: "", login: "", orgs: $none, orgsCheckedAt: ""};
+        return identity.Subject{
+            provider: "",
+            id: "",
+            login: "",
+            orgs: $none,
+            orgsCheckedAt: "",
+            orgAdmins: []
+        };
     }
     def ns as store.Namespace init store.getNamespace($db, $scopeName);
     if ($ns.kind == store.SCOPE_ORG) {
-        return identity.Subject{provider: "", id: "", login: "", orgs: $none, orgsCheckedAt: ""};
+        return identity.Subject{
+            provider: "",
+            id: "",
+            login: "",
+            orgs: $none,
+            orgsCheckedAt: "",
+            orgAdmins: []
+        };
     }
     return identity.Subject{
         provider: $ns.provider,
         id: $ns.subject,
         login: $ns.login,
         orgs: $none,
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -630,7 +870,11 @@ func mayReadErrors(db as flatdb.DB, who as identity.Subject, name as string) {
  * @param now {string} the publish timestamp (Unix seconds as text)
  * @return {PublishReply} the outcome, and the store to persist on success
  */
-export func byToken(db as flatdb.DB, who as identity.Subject, src as Source, now as string) {
+export func byToken(
+    db as flatdb.DB,
+    who as identity.Subject,
+    src as Source,
+    now as string) as PublishReply {
     def complaint as string init checkSource($src);
     if (not ($complaint == "")) {
         return refuse($db, 400, $complaint);
@@ -676,7 +920,11 @@ export func byToken(db as flatdb.DB, who as identity.Subject, src as Source, now
  * @param now {string} the publish timestamp (Unix seconds as text)
  * @return {PublishReply} the outcome, and the store to persist on success
  */
-export func byCiToken(db as flatdb.DB, t as citoken.Token, src as Source, now as string) {
+export func byCiToken(
+    db as flatdb.DB,
+    t as citoken.Token,
+    src as Source,
+    now as string) as PublishReply {
     def complaint as string init checkSource($src);
     if (not ($complaint == "")) {
         return refuse($db, 400, $complaint);
@@ -743,7 +991,7 @@ export func byTrustedPublisher(
     audience as string,
     issuer as string,
     src as Source,
-    now as string) {
+    now as string) as PublishReply {
     def complaint as string init checkSource($src);
     if (not ($complaint == "")) {
         return refuse($db, 400, $complaint);
@@ -766,6 +1014,15 @@ export func byTrustedPublisher(
             $db,
             403,
             "no trusted publisher is registered for " + $m.name + " or its scope");
+    }
+    # 8.9: under an organisation scope only an admin's or an operator's binding
+    # authorises; a member's could outlive the membership.
+    if (not trustpub.hasStanding($b, store.isOrgBinding($db, $b.deck))) {
+        return refuse(
+            $db,
+            403,
+            "the trusted publisher for " + $b.deck + " was not registered by an admin of " +
+                "the organisation or an operator; an admin must register it again");
     }
     if (trustpub.pendingExpired($b, convert.toInt($now))) {
         return refuse(
@@ -814,12 +1071,15 @@ export func byTrustedPublisher(
  * @field error {string} why not, for the operator or the caller
  * @field binding {trustpub.Binding} the binding
  * @field scope {string} the folded scope it falls under
+ * @field limited {bool} true when it was refused for a cap (kind "limit"):
+ *     the scope holds `store.MAX_BINDINGS` bindings
  */
 export def struct NewBinding {
     ok as bool,
     error as string,
     binding as trustpub.Binding,
-    scope as string
+    scope as string,
+    limited as bool
 };
 
 # bindingError is a refused NewBinding.
@@ -832,9 +1092,13 @@ func bindingError(message as string) {
         refPattern: "",
         deck: "",
         pending: false,
-        createdAt: ""
+        createdAt: "",
+        creatorProvider: "",
+        creatorSubject: "",
+        creatorLogin: "",
+        creatorRole: ""
     };
-    return NewBinding{ok: false, error: $message, binding: $none, scope: ""};
+    return NewBinding{ok: false, error: $message, binding: $none, scope: "", limited: false};
 }
 
 /**
@@ -863,7 +1127,7 @@ export func newBinding(
     repository as string,
     workflow as string,
     refs as string,
-    now as string) {
+    now as string) as NewBinding {
     def key as string init deckname.fold(strings.trim($target));
     def scopeName as string init "";
     if (store.isScopeKey($key)) {
@@ -901,6 +1165,27 @@ export func newBinding(
     if (not ($patternComplaint == "")) {
         return bindingError($patternComplaint);
     }
+    def texts as map of string to string init {
+        "repository": strings.trim($repository),
+        "workflow": strings.trim($workflow),
+        "refs": $pattern
+    };
+    for (def field in ["repository", "workflow", "refs"]) {
+        if (len($texts[$field]) > store.MAX_FIELD) {
+            return bindingError("`" + $field + "` is longer than " +
+                convert.toString(store.MAX_FIELD) + " characters");
+        }
+    }
+    # Replacing a binding adds none; a new one must fit under the cap. Expired
+    # pending bindings are purged by the caller first.
+    if (not store.hasBinding($db, $key) and
+        len(store.bindingsIn($db, $scopeName)) >= store.MAX_BINDINGS) {
+        def full as NewBinding init bindingError("@" + $scopeName + " holds " +
+            convert.toString(store.MAX_BINDINGS) +
+            " trusted publishers, the most a scope may; remove one first");
+        $full.limited = true;
+        return $full;
+    }
     def b as trustpub.Binding init trustpub.Binding{
         provider: $provider,
         repositoryId: $repoId,
@@ -909,9 +1194,13 @@ export func newBinding(
         refPattern: $pattern,
         deck: $key,
         pending: not store.isScopeKey($key) and not store.hasDeck($db, $key),
-        createdAt: $now
+        createdAt: $now,
+        creatorProvider: "",
+        creatorSubject: "",
+        creatorLogin: "",
+        creatorRole: ""
     };
-    return NewBinding{ok: true, error: "", binding: $b, scope: $scopeName};
+    return NewBinding{ok: true, error: "", binding: $b, scope: $scopeName, limited: false};
 }
 
 /**
@@ -936,7 +1225,7 @@ export func setYanked(
     who as identity.Subject,
     name as string,
     version as string,
-    yanked as bool) {
+    yanked as bool) as PublishReply {
     def deck as string init deckname.fold($name);
     if ($deck == "" or $version == "") {
         return refuse($db, 400, "missing `name` or `version`");

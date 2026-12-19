@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The deployment's configuration, from a TOML file and the environment.
@@ -31,6 +31,7 @@ use strings;
 use lists;
 use convert;
 use maps;
+import "ipnet.j" as ipnet;
 
 # Where the configuration file is looked for when nothing says otherwise, and the
 # variable that moves it.
@@ -79,6 +80,8 @@ export def struct Tls {
  *     the discovery document ("" when the deployment has not declared one)
  * @field clientIpHeader {string} the header a trusted proxy puts the real client
  *     address in ("" to record the connection's own peer, which cannot be forged)
+ * @field trustedProxies {list of string} the CIDR ranges of the proxies whose
+ *     `clientIpHeader` (and `CF-Ray`) is believed; empty believes none
  * @field addr {string} the plain HTTP listen address
  * @field dbPath {string} the flatdb document
  * @field logFile {string} the operational log ("" for console only)
@@ -90,6 +93,10 @@ export def struct Tls {
  * @field identityClientId {string} the OAuth application id
  * @field identitySecret {string} the client secret, where one is needed
  * @field identityScopes {string} override the requested scopes
+ * @field identityTrustUsernames {bool} the operator's assertion that the
+ *     identity provider's usernames are unique and fixed per account, which the
+ *     `derived` policy and the `service` username mapping rely on; required for
+ *     either with `oidc`, whose `preferred_username` a user may be able to edit
  * @field tokenKey {string} the HMAC key the registry signs its own tokens with
  * @field policy {string} the claim policy: operator / derived / firstcome
  * @field forge {string} the forge module
@@ -102,8 +109,11 @@ export def struct Tls {
  *     before a refresh is refused (8.7); 0 turns the check off
  * @field authRateLimit {int} requests per minute one client address may make to
  *     the `/auth` routes together; 0 turns the limit off
- * @field writeRateLimit {int} writes per minute per authenticated subject (per
- *     client address for trusted publishing); 0 turns the limit off
+ * @field writeRateLimit {int} writes per minute per authenticated subject, a
+ *     publish aside; 0 turns the limit off
+ * @field publishRateLimit {int} publishes per minute per authenticated subject,
+ *     CI token, or trusted repository id (refused credentials: per client
+ *     address); 0 turns the limit off
  * @field readRateLimit {int} `/resolve-graph` and full `/search` listings per
  *     minute per client address; 0 turns the limit off
  * @field respondTimeoutSeconds {int} how long a request may take before the
@@ -111,7 +121,9 @@ export def struct Tls {
  * @field sourceAuthority {string} how a publish proves push access to its
  *     repository (7.1 route A): `login`, `service`, or "" to choose by whether
  *     identity and forge are the same service (see `sourceAuthorityOf`)
- * @field trustpubAudience {string} the `aud` a CI token must carry (8.9)
+ * @field trustpubAudience {string} switches trusted publishing (8.9) on when set;
+ *     it must be the origin of `canonicalUrl`, the audience the registry
+ *     advertises and verifies (`trustpubAudienceOf`), or the boot stops
  * @field trustpubProvider {string} which CI issuer is accepted
  * @field trustpubIssuer {string} the OIDC issuer, for anything self-hosted
  * @field tls {Tls} the TLS and ACME settings
@@ -119,6 +131,7 @@ export def struct Tls {
 export def struct Config {
     canonicalUrl as string,
     clientIpHeader as string,
+    trustedProxies as list of string,
     addr as string,
     dbPath as string,
     logFile as string,
@@ -130,6 +143,7 @@ export def struct Config {
     identityClientId as string,
     identitySecret as string,
     identityScopes as string,
+    identityTrustUsernames as bool,
     tokenKey as string,
     policy as string,
     forge as string,
@@ -142,6 +156,7 @@ export def struct Config {
     orgMaxAgeHours as int,
     authRateLimit as int,
     writeRateLimit as int,
+    publishRateLimit as int,
     readRateLimit as int,
     trustpubAudience as string,
     trustpubProvider as string,
@@ -154,11 +169,12 @@ export def struct Config {
  * default is the narrow choice (no TLS, no logins, no trusted publishing).
  * @return {Config} the defaults
  */
-export func defaults() {
+export func defaults() as Config {
     def noDomains as list of string init [];
     return Config{
         canonicalUrl: "",
         clientIpHeader: "",
+        trustedProxies: $noDomains,
         addr: ":8080",
         dbPath: "data/decks.json",
         logFile: "",
@@ -170,6 +186,7 @@ export func defaults() {
         identityClientId: "",
         identitySecret: "",
         identityScopes: "",
+        identityTrustUsernames: false,
         tokenKey: "",
         policy: "derived",
         forge: "github",
@@ -182,6 +199,7 @@ export func defaults() {
         orgMaxAgeHours: 168,
         authRateLimit: 30,
         writeRateLimit: 60,
+        publishRateLimit: 6,
         readRateLimit: 120,
         trustpubAudience: "",
         trustpubProvider: "github-actions",
@@ -267,7 +285,7 @@ func names(doc as toml.Value, pointer as string, fallback as list of string) {
  * @return {Config} the merged configuration
  * @throws {Error} when the text is not valid TOML
  */
-export func applyToml(base as Config, text as string) {
+export func applyToml(base as Config, text as string) as Config {
     if (strings.trim($text) == "") {
         return $base;
     }
@@ -275,9 +293,11 @@ export func applyToml(base as Config, text as string) {
     def out as Config init $base;
     $out.canonicalUrl = trimSlash(str($doc, "/url", $out.canonicalUrl));
     $out.clientIpHeader = str($doc, "/clientIpHeader", $out.clientIpHeader);
+    $out.trustedProxies = names($doc, "/trustedProxies", $out.trustedProxies);
     $out.addr = str($doc, "/addr", $out.addr);
     $out.maxInFlight = count($doc, "/maxInFlight", $out.maxInFlight);
     $out.writeRateLimit = count($doc, "/writeRateLimit", $out.writeRateLimit);
+    $out.publishRateLimit = count($doc, "/publishRateLimit", $out.publishRateLimit);
     $out.readRateLimit = count($doc, "/readRateLimit", $out.readRateLimit);
     $out.respondTimeoutSeconds = count($doc, "/respondTimeout", $out.respondTimeoutSeconds);
     $out.dbPath = str($doc, "/db", $out.dbPath);
@@ -290,6 +310,10 @@ export func applyToml(base as Config, text as string) {
     $out.identityClientId = str($doc, "/identity/clientId", $out.identityClientId);
     $out.identitySecret = str($doc, "/identity/secret", $out.identitySecret);
     $out.identityScopes = str($doc, "/identity/scopes", $out.identityScopes);
+    $out.identityTrustUsernames = flag(
+        $doc,
+        "/identity/trustUsernames",
+        $out.identityTrustUsernames);
     $out.orgMaxAgeHours = count($doc, "/identity/orgMaxAge", $out.orgMaxAgeHours);
     $out.authRateLimit = count($doc, "/identity/rateLimit", $out.authRateLimit);
     $out.tokenKey = str($doc, "/tokenKey", $out.tokenKey);
@@ -337,7 +361,7 @@ func envStr(env as map of string to string, key as string, fallback as string) {
  * @param fallback {bool} what to keep when it is unset or unrecognised
  * @return {bool} the resolved value
  */
-export func envFlag(env as map of string to string, key as string, fallback as bool) {
+export func envFlag(env as map of string to string, key as string, fallback as bool) as bool {
     if (not maps.has($env, $key)) {
         return $fallback;
     }
@@ -376,10 +400,11 @@ func envList(env as map of string to string, key as string, fallback as list of 
  * @param env {map of string to string} the environment
  * @return {Config} the merged configuration
  */
-export func applyEnv(base as Config, env as map of string to string) {
+export func applyEnv(base as Config, env as map of string to string) as Config {
     def out as Config init $base;
     $out.canonicalUrl = trimSlash(envStr($env, "REGISTRY_URL", $out.canonicalUrl));
     $out.clientIpHeader = envStr($env, "REGISTRY_CLIENT_IP_HEADER", $out.clientIpHeader);
+    $out.trustedProxies = envList($env, "REGISTRY_TRUSTED_PROXIES", $out.trustedProxies);
     $out.addr = envStr($env, "REGISTRY_ADDR", $out.addr);
     $out.dbPath = envStr($env, "REGISTRY_DB", $out.dbPath);
     $out.logFile = envStr($env, "REGISTRY_LOG", $out.logFile);
@@ -391,6 +416,10 @@ export func applyEnv(base as Config, env as map of string to string) {
     $out.identityClientId = envStr($env, "REGISTRY_IDENTITY_CLIENTID", $out.identityClientId);
     $out.identitySecret = envStr($env, "REGISTRY_IDENTITY_SECRET", $out.identitySecret);
     $out.identityScopes = envStr($env, "REGISTRY_IDENTITY_SCOPES", $out.identityScopes);
+    $out.identityTrustUsernames = envFlag(
+        $env,
+        "REGISTRY_IDENTITY_TRUST_USERNAMES",
+        $out.identityTrustUsernames);
     $out.tokenKey = envStr($env, "REGISTRY_TOKEN_KEY", $out.tokenKey);
     $out.policy = envStr($env, "REGISTRY_POLICY", $out.policy);
     $out.forge = envStr($env, "REGISTRY_FORGE", $out.forge);
@@ -418,6 +447,7 @@ export func applyEnv(base as Config, env as map of string to string) {
         $out.tls.renewBeforeDays);
     $out.maxInFlight = envInt($env, "REGISTRY_MAX_IN_FLIGHT", $out.maxInFlight);
     $out.writeRateLimit = envInt($env, "REGISTRY_WRITE_RATE_LIMIT", $out.writeRateLimit);
+    $out.publishRateLimit = envInt($env, "REGISTRY_PUBLISH_RATE_LIMIT", $out.publishRateLimit);
     $out.readRateLimit = envInt($env, "REGISTRY_READ_RATE_LIMIT", $out.readRateLimit);
     $out.orgMaxAgeHours = envInt($env, "REGISTRY_ORG_MAX_AGE", $out.orgMaxAgeHours);
     $out.authRateLimit = envInt($env, "REGISTRY_AUTH_RATE_LIMIT", $out.authRateLimit);
@@ -428,8 +458,10 @@ export func applyEnv(base as Config, env as map of string to string) {
     return $out;
 }
 
-# envInt reads a whole number from the environment. Unset, empty, or not a number
-# leaves the configured value in place.
+# envInt reads a whole number from the environment. Unset or empty leaves the
+# configured value in place; anything but an optionally signed run of digits
+# throws kind "config" naming the variable, so a typo stops the boot instead of
+# running on the configured value.
 func envInt(env as map of string to string, name as string, fallback as int) {
     if (not maps.has($env, $name)) {
         return $fallback;
@@ -438,10 +470,39 @@ func envInt(env as map of string to string, name as string, fallback as int) {
     if ($raw == "") {
         return $fallback;
     }
+    def digits as string init $raw;
+    if (strings.startsWith($digits, "-")) {
+        $digits = $digits[1..len($digits)];
+    }
+    def ok as bool init not ($digits == "") and len($digits) <= 18;
+    for (def ch in strings.chars($digits)) {
+        if ($ch < "0" or $ch > "9") {
+            $ok = false;
+        }
+    }
+    if (not $ok) {
+        throw Error{
+            kind: "config",
+            message: $name + " must be a whole number, not \"" + $raw + "\"",
+            file: "",
+            line: 0,
+            col: 0
+        };
+    }
+    return convert.toInt($raw);
+}
+
+# isCidr reports whether a trusted-proxy entry is an address range ipnet reads,
+# written with its prefix length.
+func isCidr(range as string) {
+    if (not strings.contains($range, "/")) {
+        return false;
+    }
     try {
-        return convert.toInt($raw);
+        ipnet.parse($range);
+        return true;
     } catch (err) {
-        return $fallback;
+        return false;
     }
 }
 
@@ -452,7 +513,7 @@ func envInt(env as map of string to string, name as string, fallback as int) {
  * @param name {string} the current variable name
  * @return {string} the deprecated equivalent, or "" if the name is not ours
  */
-export func legacyNameOf(name as string) {
+export func legacyNameOf(name as string) as string {
     if (not strings.startsWith($name, PREFIX)) {
         return "";
     }
@@ -466,6 +527,16 @@ def const FORGES as list of string init ["github", "gitlab", "gitea", "forgejo"]
 def const POLICIES as list of string init ["derived", "operator", "firstcome"];
 
 /**
+ * The most requests `maxInFlight` may admit at once.
+ */
+export def const MAX_IN_FLIGHT as int init 4096;
+
+/**
+ * The longest `respondTimeout` accepted, in seconds.
+ */
+export def const MAX_RESPOND_TIMEOUT as int init 3600;
+
+/**
  * The shortest `tokenKey` accepted, in characters.
  */
 export def const MIN_TOKEN_KEY as int init 32;
@@ -476,7 +547,7 @@ export def const MIN_TOKEN_KEY as int init 32;
  * @param cfg {Config} the resolved configuration
  * @return {string} the complaint, or "" when the configuration is usable
  */
-export func problem(cfg as Config) {
+export func problem(cfg as Config) as string {
     if (not lists.contains(IDENTITIES, $cfg.identity)) {
         return "unknown identity provider \"" + $cfg.identity + "\"; expected one of " +
             strings.join(IDENTITIES, ", ");
@@ -489,8 +560,8 @@ export func problem(cfg as Config) {
         return "unknown policy \"" + $cfg.policy + "\"; expected one of " +
             strings.join(POLICIES, ", ");
     }
-    if ($cfg.maxInFlight < 1) {
-        return "maxInFlight must be at least 1";
+    if ($cfg.maxInFlight < 1 or $cfg.maxInFlight > MAX_IN_FLIGHT) {
+        return "maxInFlight must be between 1 and " + convert.toString(MAX_IN_FLIGHT);
     }
     if ($cfg.orgMaxAgeHours < 0) {
         return "identity.orgMaxAge must be 0 (off) or a number of hours";
@@ -501,11 +572,15 @@ export func problem(cfg as Config) {
     if ($cfg.writeRateLimit < 0) {
         return "writeRateLimit must be 0 (off) or requests per minute";
     }
+    if ($cfg.publishRateLimit < 0) {
+        return "publishRateLimit must be 0 (off) or requests per minute";
+    }
     if ($cfg.readRateLimit < 0) {
         return "readRateLimit must be 0 (off) or requests per minute";
     }
-    if ($cfg.respondTimeoutSeconds < 1) {
-        return "respondTimeout must be at least 1 second";
+    if ($cfg.respondTimeoutSeconds < 1 or $cfg.respondTimeoutSeconds > MAX_RESPOND_TIMEOUT) {
+        return "respondTimeout must be between 1 and " +
+            convert.toString(MAX_RESPOND_TIMEOUT) + " seconds";
     }
     # The key signs every bearer token and seals every stored forge credential,
     # so a short one is guessable. The documented `openssl rand -hex 32` gives 64.
@@ -513,13 +588,27 @@ export func problem(cfg as Config) {
         return "tokenKey must be at least " + convert.toString(MIN_TOKEN_KEY) +
             " characters; generate one with: openssl rand -hex 32";
     }
+    for (def range in $cfg.trustedProxies) {
+        if (not isCidr($range)) {
+            return "trustedProxies: " + $range + " is not a CIDR range (such as 10.0.0.0/8 " +
+                "or 2001:db8::/32)";
+        }
+    }
     def authority as string init authorityProblem($cfg);
     if (not ($authority == "")) {
         return $authority;
     }
+    def usernames as string init usernameTrustProblem($cfg);
+    if (not ($usernames == "")) {
+        return $usernames;
+    }
     def base as string init baseUrlProblem($cfg);
     if (not ($base == "")) {
         return $base;
+    }
+    def audience as string init audienceProblem($cfg);
+    if (not ($audience == "")) {
+        return $audience;
     }
     if (not $cfg.tls.enabled) {
         return "";
@@ -565,7 +654,7 @@ export func problem(cfg as Config) {
  * @param cfg {Config} the merged configuration
  * @return {string} `login` or `service`, or the unrecognised value as given
  */
-export func sourceAuthorityOf(cfg as Config) {
+export func sourceAuthorityOf(cfg as Config) as string {
     def explicit as string init strings.lower(strings.trim($cfg.sourceAuthority));
     if (not ($explicit == "")) {
         return $explicit;
@@ -580,8 +669,169 @@ export func sourceAuthorityOf(cfg as Config) {
 def const MIN_RENEW_DAYS as int init 1;
 def const MAX_RENEW_DAYS as int init 88;
 
-# baseUrlProblem refuses a provider or forge base URL that would carry tokens
-# in clear: anything but `https`, unless the host is the machine itself.
+# usernameTrustProblem refuses, once logins are on, what would trust an OIDC
+# provider's `preferred_username` as an identity without the operator saying
+# so: the `derived` policy (a claim matches it) and the `service` source
+# authority (a login is linked to the forge account of that name). OIDC
+# promises only that `sub` is stable; many providers let a user edit the
+# username, which would claim another's scope or borrow their push access.
+func usernameTrustProblem(cfg as Config) {
+    if (not ($cfg.identity == "oidc") or $cfg.identityTrustUsernames) {
+        return "";
+    }
+    if (strings.trim($cfg.identityClientId) == "" or strings.trim($cfg.tokenKey) == "") {
+        return "";
+    }
+    def relies as string init "";
+    if ($cfg.policy == "derived") {
+        $relies = "the `derived` policy matches scopes against";
+    } elseif (sourceAuthorityOf($cfg) == "service") {
+        $relies = "forge.sourceAuthority `service` links forge accounts by";
+    } else {
+        return "";
+    }
+    return $relies + " the OIDC provider's usernames, which a user may be able to " +
+        "change; set identity.trustUsernames (REGISTRY_IDENTITY_TRUST_USERNAMES) " +
+        "only if the provider's usernames are unique and fixed per account";
+}
+
+/**
+ * The trusted-publishing audience (8.9): the origin of the configured `url`
+ * (`originOf`), never a value of its own, so a CI job asks for the audience
+ * its client derives from the registry URL it was given. "" when `url` is unset
+ * or has no origin. Pure.
+ * @param cfg {Config} the merged configuration
+ * @return {string} the audience, such as `https://registry.example`, or ""
+ */
+export func trustpubAudienceOf(cfg as Config) as string {
+    return originOf($cfg.canonicalUrl);
+}
+
+/**
+ * The origin of an absolute `http` or `https` URL (RFC 6454):
+ * `scheme://host[:port]`, scheme and host lowercased, the scheme's default port
+ * and any path dropped. "" for anything else: another scheme, no host, user
+ * info, a query or fragment, a host outside letters, digits, `-` and `.` (or a
+ * bracketed IPv6 address), or a port that is not 1 to 65535. Pure.
+ * @param url {string} the URL
+ * @return {string} the origin, or ""
+ */
+export func originOf(url as string) as string {
+    def u as string init strings.trim($url);
+    def sep as int init strings.indexOf($u, "://");
+    if ($sep <= 0) {
+        return "";
+    }
+    def scheme as string init strings.lower($u[..$sep]);
+    def defaultPort as string init "";
+    if ($scheme == "https") {
+        $defaultPort = "443";
+    } elseif ($scheme == "http") {
+        $defaultPort = "80";
+    } else {
+        return "";
+    }
+    def rest as string init $u[$sep + 3..len($u)];
+    if (strings.contains($rest, "?") or strings.contains($rest, "#") or
+        strings.contains($rest, "@")) {
+        return "";
+    }
+    def slash as int init strings.indexOf($rest, "/");
+    if ($slash >= 0) {
+        $rest = $rest[..$slash];
+    }
+    def host as string init strings.lower($rest);
+    def port as string init "";
+    def allowed as string init "abcdefghijklmnopqrstuvwxyz0123456789-.";
+    def bracketed as bool init strings.startsWith($host, "[");
+    if ($bracketed) {
+        def close as int init strings.indexOf($host, "]");
+        if ($close < 2) {
+            return "";
+        }
+        def after as string init $host[$close + 1..len($host)];
+        if (not ($after == "")) {
+            if (not strings.startsWith($after, ":")) {
+                return "";
+            }
+            $port = $after[1..len($after)];
+            if ($port == "") {
+                return "";
+            }
+        }
+        $host = $host[1..$close];
+        $allowed = "0123456789abcdef:.";
+    } else {
+        def colon as int init strings.indexOf($host, ":");
+        if ($colon >= 0) {
+            $port = $host[$colon + 1..len($host)];
+            $host = $host[..$colon];
+            if ($port == "") {
+                return "";
+            }
+        }
+    }
+    if ($host == "") {
+        return "";
+    }
+    for (def ch in strings.chars($host)) {
+        if (strings.indexOf($allowed, $ch) < 0) {
+            return "";
+        }
+    }
+    if ($bracketed) {
+        $host = "[" + $host + "]";
+    }
+    if ($port == "") {
+        return $scheme + "://" + $host;
+    }
+    if (len($port) > 5) {
+        return "";
+    }
+    for (def ch in strings.chars($port)) {
+        if (strings.indexOf("0123456789", $ch) < 0) {
+            return "";
+        }
+    }
+    def number as int init convert.toInt($port);
+    if ($number < 1 or $number > 65535) {
+        return "";
+    }
+    if (convert.toString($number) == $defaultPort) {
+        return $scheme + "://" + $host;
+    }
+    return $scheme + "://" + $host + ":" + convert.toString($number);
+}
+
+# audienceProblem refuses a trusted-publishing audience that is not the origin
+# of `url`: the one value a client derives from the registry URL it was given
+# and mints a token for (8.9), so any other would refuse every CI publish.
+func audienceProblem(cfg as Config) {
+    def configured as string init strings.trim($cfg.trustpubAudience);
+    if ($configured == "") {
+        return "";
+    }
+    def origin as string init trustpubAudienceOf($cfg);
+    if (strings.trim($cfg.canonicalUrl) == "") {
+        return "trustedPublishing.audience is \"" + $configured + "\" but url (REGISTRY_URL) " +
+            "is unset; the audience is the origin of url, so set url";
+    }
+    if ($origin == "") {
+        return "url \"" + $cfg.canonicalUrl + "\" has no origin (an absolute http or https " +
+            "URL with a host and nothing after the path), so it gives no trusted-publishing " +
+            "audience";
+    }
+    if (not ($configured == $origin)) {
+        return "trustedPublishing.audience is \"" + $configured + "\" but the origin of url " +
+            "is \"" + $origin + "\"; the audience must be that origin, so set " +
+            "trustedPublishing.audience (REGISTRY_TRUSTPUB_AUDIENCE) to \"" + $origin + "\"";
+    }
+    return "";
+}
+
+# baseUrlProblem refuses a provider, forge or CI issuer base URL that would
+# carry tokens or keys in clear: anything but `https`, unless the host is the
+# machine itself.
 func baseUrlProblem(cfg as Config) {
     if (not secureBase($cfg.identityBaseUrl)) {
         return "identity.baseUrl must be an https URL (http is allowed for a loopback host only)";
@@ -589,12 +839,21 @@ func baseUrlProblem(cfg as Config) {
     if (not secureBase($cfg.forgeBaseUrl)) {
         return "forge.baseUrl must be an https URL (http is allowed for a loopback host only)";
     }
+    if (not secureBase($cfg.trustpubIssuer)) {
+        return "trustedPublishing.issuer must be an https URL " +
+            "(http is allowed for a loopback host only)";
+    }
     return "";
 }
 
-# secureBase accepts "" (the module default), any `https://` URL, and an
-# `http://` URL whose host is loopback (a provider on the same machine, tests).
-func secureBase(url as string) {
+/**
+ * Whether a URL may carry tokens or choose keys: "" (the module default), any
+ * `https://` URL, or an `http://` URL whose host is loopback (a provider on the
+ * same machine, tests).
+ * @param url {string} the URL as configured or received
+ * @return {bool} true when it is safe to send to
+ */
+export func secureBase(url as string) as bool {
     def u as string init strings.lower(strings.trim($url));
     if ($u == "" or strings.startsWith($u, "https://")) {
         return true;
@@ -679,7 +938,7 @@ func authorityProblem(cfg as Config) {
  * @param directory {string} the configured directory URL
  * @return {bool} true when it looks like a staging endpoint
  */
-export func isStaging(directory as string) {
+export func isStaging(directory as string) as bool {
     return strings.contains(strings.lower($directory), "staging");
 }
 
@@ -691,7 +950,7 @@ export func isStaging(directory as string) {
  * @param addr {string} the listen address
  * @return {string} a URL to print
  */
-export func displayUrl(scheme as string, addr as string) {
+export func displayUrl(scheme as string, addr as string) as string {
     if (strings.startsWith($addr, ":")) {
         return $scheme + "://localhost" + $addr;
     }
@@ -732,7 +991,7 @@ export def struct EnvRead {
  * @param names {list of string} the current variable names to read
  * @return {EnvRead} the values, and which of them came from a deprecated name
  */
-export func readEnv(names as list of string) {
+export func readEnv(names as list of string) as EnvRead {
     def values as map of string to string init {};
     def deprecated as list of string init [];
     for (def name in $names) {

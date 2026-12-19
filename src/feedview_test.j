@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for feedview.j: which versions a feed shows, in which order,
 # its parameters, its validators, and that both formats parse back. Run with:
@@ -398,16 +398,42 @@ func hostileDb() {
 
 func testAHostileDescriptionIsEscaped() {
     def db as flatdb.DB init hostileDb();
+    def literal as string init '<script>alert("x")</script> & ]]> &amp; tail';
     for (def format in [ATOM, RSS]) {
         def text as string init render(prepare($db, collect($db), $format, "", "", NOW, BASE));
         testing.assertFalse(strings.contains($text, "<script>"));
-        testing.assertTrue(strings.contains($text, "&lt;script&gt;"));
+        if ($format == RSS) {
+            testing.assertTrue(strings.contains($text, "&amp;lt;script&amp;gt;"));
+        } else {
+            testing.assertTrue(strings.contains($text, "&lt;script&gt;"));
+        }
         testing.assertTrue(strings.contains($text, "&amp;amp;"));
         def back as feed.Feed init feed.parse($text);
-        testing.assertEqual(
-            $back.entries[0].summary,
-            '<script>alert("x")</script> & ]]> &amp; tail');
+        # Atom's summary is text; RSS's description is HTML, so a reader
+        # decodes it once more
+        def shown as string init $back.entries[0].summary;
+        if ($format == RSS) {
+            $shown = html.unescape($shown);
+        }
+        testing.assertEqual($shown, $literal);
     }
+}
+
+func testAnRssDescriptionIsTextToAReaderThatRendersHtml() {
+    # an RSS reader decodes <description> and renders it as HTML; markup in a
+    # manifest description must reach it escaped, and decode to the text
+    def evil as string init '<img src=x onerror=alert(1)> a < b & "c"';
+    def db as flatdb.DB init store.putVersion(
+        emptyDb(),
+        "@acme/tool",
+        "",
+        ver("1.0.0", DAY, $evil));
+    def text as string init render(prepare($db, collect($db), RSS, "", "", NOW, BASE));
+    def item as xml.Value init xml.get(xml.get(xml.decode($text), "channel"), "item");
+    def described as string init xml.text(xml.get($item, "description"));
+    testing.assertFalse(strings.contains($described, "<"));
+    testing.assertContains($described, "&lt;img src=x onerror=alert(1)&gt;");
+    testing.assertEqual(html.unescape($described), $evil);
 }
 
 func testTheAtomDocumentHasEveryRequiredElement() {

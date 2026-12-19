@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for the derived claim policy. Run with:
 #
@@ -16,7 +16,8 @@ func mplx() {
         id: "1234567",
         login: "mplx",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -43,7 +44,8 @@ func testComparisonIsCaseInsensitiveOnBothSides() {
         id: "1",
         login: "Netflix",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertTrue(claim($shouty, "netflix").allowed);
     testing.assertTrue(claim($shouty, "NETFLIX").allowed);
@@ -56,7 +58,8 @@ func testAReservedNameIsRefusedEvenWhenItMatches() {
         id: "9",
         login: "jennifer",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def d as policy.Decision init claim($owner, "jennifer");
     testing.assertFalse($d.allowed);
@@ -70,7 +73,8 @@ func testAnIdentityWithNoUsernameDerivesNothing() {
         id: "sub-abc",
         login: "",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def d as policy.Decision init claim($anon, "anything");
     testing.assertFalse($d.allowed);
@@ -84,7 +88,8 @@ func testARefusalNamesTheOrganisationsTheTokenCarries() {
         id: "1234567",
         login: "mplx",
         orgs: {"gmitirol": "42"},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def out as policy.Decision init matchesLogin($who, "viverto", []);
     testing.assertFalse($out.allowed);
@@ -99,7 +104,8 @@ func testARefusalWithNoOrganisationsSaysSo() {
         id: "1234567",
         login: "mplx",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertContains(matchesLogin($who, "viverto", []).reason, "(none)");
 }

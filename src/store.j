@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The deck-registry store over a `flatdb` JSON document. A registry holds many
@@ -42,6 +42,8 @@ use strings;
 use lists;
 use convert;
 use fs;
+use hash;
+use encoding;
 import "flatdb.j" as flatdb;
 import "semver.j" as semver;
 import "./constraint.j" as constraint;
@@ -66,6 +68,30 @@ func ptrUnescape(token as string) {
 # The two delivery kinds a version record may declare.
 export def const KIND_GIT as string init "git";
 export def const KIND_TARGZ as string init "tar.gz";
+
+# Growth caps (specification 11). Every one is checked before the write that
+# would pass it, which is refused with kind "limit"; none truncates. The record
+# caps match what jvc refuses to read (`MAX_VERSIONS`, `MAX_FIELD`).
+/** The most versions one deck may hold. */
+export def const MAX_VERSIONS as int init 4096;
+/** The most decks one scope may hold. */
+export def const MAX_DECKS as int init 1000;
+/** The most co-owners one scope may have, its owner aside. */
+export def const MAX_CO_OWNERS as int init 32;
+/** The most trusted-publisher bindings under one scope, its own included. */
+export def const MAX_BINDINGS as int init 64;
+/** The most live refresh tokens one account holds; a new login evicts the oldest. */
+export def const MAX_REFRESH as int init 32;
+/** The longest repository, workflow, ref pattern, version or constraint, in characters. */
+export def const MAX_FIELD as int init 256;
+/** The largest README a version may record, in bytes (UTF-8); a deck page renders it. */
+export def const MAX_README_BYTES as int init 65536;
+/**
+ * The largest deck record `GET /deck` may serve, in bytes: jvc's cap on one
+ * JSON reply (4 MiB), so a client can always read the record. Kept 64 KiB
+ * under it for what the reply adds (`movedFrom`).
+ */
+export def const MAX_RECORD_BYTES as int init 4128768;
 
 # The characters a commit SHA and a sha256 digest are written in, the lengths
 # each must have, and the prefix a checksum names its algorithm with.
@@ -99,7 +125,7 @@ func isLowerHex(s as string, n as int) {
  * @param s {string} the candidate SHA
  * @return {bool} true when s is a full commit SHA
  */
-export func isCommit(s as string) {
+export func isCommit(s as string) as bool {
     return isLowerHex($s, COMMIT_LEN);
 }
 
@@ -118,7 +144,7 @@ export func isCommit(s as string) {
  * @param s {string} the candidate ref name
  * @return {bool} true when the name could be read as an object id
  */
-export func isObjectIdLike(s as string) {
+export func isObjectIdLike(s as string) as bool {
     if (len($s) < ABBREV_MIN or len($s) > OBJECT_ID_MAX) {
         return false;
     }
@@ -137,7 +163,7 @@ export func isObjectIdLike(s as string) {
  * @param s {string} the candidate checksum
  * @return {bool} true when s is a well-formed checksum
  */
-export func isChecksum(s as string) {
+export func isChecksum(s as string) as bool {
     if (not strings.startsWith($s, CHECKSUM_PREFIX)) {
         return false;
     }
@@ -233,7 +259,7 @@ func versionPtr(name as string, version as string) {
  * @param db {flatdb.DB} the store to normalize
  * @return {flatdb.DB} a store whose `decks` table exists
  */
-export func ensureSchema(db as flatdb.DB) {
+export func ensureSchema(db as flatdb.DB) as flatdb.DB {
     if (not flatdb.has($db, "/decks")) {
         return flatdb.set($db, "/decks", json.map());
     }
@@ -246,7 +272,7 @@ export func ensureSchema(db as flatdb.DB) {
  * @param path {string} the backing file path
  * @return {flatdb.DB} the opened, schema-normalized store
  */
-export func open(path as string) {
+export func open(path as string) as flatdb.DB {
     return ensureSchema(flatdb.open($path));
 }
 
@@ -255,8 +281,45 @@ export func open(path as string) {
  * @param db {flatdb.DB} the store to write
  * @throws {Error} on a filesystem write failure
  */
-export func save(db as flatdb.DB) {
+export func save(db as flatdb.DB) as null {
     flatdb.save($db);
+}
+
+/**
+ * How long after its last change a store file's mtime and size alone name its
+ * content, in nanoseconds. Two saves of one size inside one timestamp tick
+ * leave both unchanged; ticks are at most 2 s (FAT; most filesystems are far
+ * finer), so a file changed less than this long ago is told apart by a hash.
+ */
+export def const SETTLE_NANOS as int init 5000000000;
+
+/**
+ * A key for the store file's current content, cheap enough to compute per
+ * request: its mtime and size, and the content's SHA-256 too while the file
+ * changed within `SETTLE_NANOS` of `nowNanos` (`versionOf`). Readers key
+ * shared parsed copies and `ETag`s on it.
+ * @param path {string} the store file, which must exist
+ * @param nowNanos {int} the current time (Unix nanoseconds)
+ * @return {string} the key
+ */
+export func fileVersion(path as string, nowNanos as int) as string {
+    return versionOf($path, fs.stat($path), $nowNanos);
+}
+
+/**
+ * `fileVersion` from a `stat` already taken. Stat first, then hash: a key is
+ * never newer than the content it was computed from.
+ * @param path {string} the store file
+ * @param st {fs.Stat} its stat
+ * @param nowNanos {int} the current time (Unix nanoseconds)
+ * @return {string} the key
+ */
+export func versionOf(path as string, st as fs.Stat, nowNanos as int) as string {
+    def key as string init convert.toString($st.mtimeNanos) + ":" + convert.toString($st.size);
+    if ($nowNanos - $st.mtimeNanos >= SETTLE_NANOS) {
+        return $key;
+    }
+    return $key + ":" + encoding.toText("hex", hash.compute("sha256", fs.readBytes($path)));
 }
 
 /**
@@ -264,7 +327,7 @@ export func save(db as flatdb.DB) {
  * @param db {flatdb.DB} the store to read
  * @return {list of string} the deck names (empty when the registry is empty)
  */
-export func listDecks(db as flatdb.DB) {
+export func listDecks(db as flatdb.DB) as list of string {
     if (not flatdb.has($db, "/decks")) {
         def none as list of string init [];
         return $none;
@@ -277,12 +340,28 @@ export func listDecks(db as flatdb.DB) {
 }
 
 /**
+ * How many decks a scope holds (`MAX_DECKS`).
+ * @param db {flatdb.DB} the store to read
+ * @param scope {string} the folded scope, without `@`
+ * @return {int} the number of decks under it
+ */
+export func deckCountIn(db as flatdb.DB, scope as string) as int {
+    def n as int init 0;
+    for (def name in listDecks($db)) {
+        if (deckname.scopeOf($name) == $scope) {
+            $n = $n + 1;
+        }
+    }
+    return $n;
+}
+
+/**
  * Report whether a deck exists in the registry.
  * @param db {flatdb.DB} the store to read
  * @param name {string} the deck name
  * @return {bool} true when the deck is present
  */
-export func hasDeck(db as flatdb.DB, name as string) {
+export func hasDeck(db as flatdb.DB, name as string) as bool {
     return flatdb.has($db, deckPtr($name));
 }
 
@@ -294,8 +373,43 @@ export func hasDeck(db as flatdb.DB, name as string) {
  * @return {json.Value} the deck record
  * @throws {Error} when the deck does not exist
  */
-export func getDeckJson(db as flatdb.DB, name as string) {
+export func getDeckJson(db as flatdb.DB, name as string) as json.Value {
     return flatdb.get($db, deckPtr($name));
+}
+
+/**
+ * A deck's record as `GET /deck` serves it: `getDeckJson` without `readme`,
+ * which only the web pages show. A client reads the record on every
+ * resolution, so a README there cost every install its download and counted
+ * against the client's reply cap. The caller should check `hasDeck` first.
+ * @param db {flatdb.DB} the store to read
+ * @param name {string} the deck name
+ * @return {json.Value} the deck record, without `readme`
+ * @throws {Error} when the deck does not exist
+ */
+export func getDeckApiJson(db as flatdb.DB, name as string) as json.Value {
+    def rec as json.Value init getDeckJson($db, $name);
+    if (json.has($rec, "/readme")) {
+        $rec = json.remove($rec, "/readme");
+    }
+    return $rec;
+}
+
+/**
+ * The size of a deck's API record (`getDeckApiJson`) in bytes, encoded. A
+ * publish that would take it past `MAX_RECORD_BYTES` is refused. The caller
+ * should check `hasDeck` first.
+ * @param db {flatdb.DB} the store to read
+ * @param name {string} the deck name
+ * @return {int} the encoded size, in bytes
+ */
+export func deckRecordBytes(db as flatdb.DB, name as string) as int {
+    def text as string init json.encode(getDeckApiJson($db, $name));
+    # Characters are at most 4 bytes, so a small record needs no encoding.
+    if (len($text) * 4 <= MAX_RECORD_BYTES) {
+        return len($text);
+    }
+    return len(encoding.encode("utf-8", $text));
 }
 
 /**
@@ -304,7 +418,7 @@ export func getDeckJson(db as flatdb.DB, name as string) {
  * @param name {string} the deck name
  * @return {string} the deck description, or ""
  */
-export func deckDescription(db as flatdb.DB, name as string) {
+export func deckDescription(db as flatdb.DB, name as string) as string {
     def ptr as string init deckPtr($name) + "/description";
     if (flatdb.has($db, $ptr)) {
         return json.asString(flatdb.get($db, $ptr));
@@ -319,7 +433,7 @@ export func deckDescription(db as flatdb.DB, name as string) {
  * @param name {string} the deck name
  * @return {list of string} the version strings
  */
-export func listVersions(db as flatdb.DB, name as string) {
+export func listVersions(db as flatdb.DB, name as string) as list of string {
     if (not flatdb.has($db, versionsPtr($name))) {
         def none as list of string init [];
         return $none;
@@ -437,7 +551,7 @@ func semverOrder(parsed as list of semver.Version) {
  * @param name {string} the deck name
  * @return {list of string} the version strings, highest first
  */
-export func listVersionsDescending(db as flatdb.DB, name as string) {
+export func listVersionsDescending(db as flatdb.DB, name as string) as list of string {
     def all as list of string init listVersions($db, $name);
     if (len($all) < 2) {
         return $all;
@@ -479,7 +593,7 @@ export func listVersionsDescending(db as flatdb.DB, name as string) {
  * @param version {string} the version about to be written
  * @return {string} the stored version with the same precedence, or ""
  */
-export func publishedAs(db as flatdb.DB, name as string, version as string) {
+export func publishedAs(db as flatdb.DB, name as string, version as string) as string {
     def bare as string init withoutBuild($version);
     for (def v in listVersions($db, $name)) {
         if (withoutBuild($v) == $bare) {
@@ -505,7 +619,7 @@ func withoutBuild(version as string) {
  * @param version {string} the version string
  * @return {bool} true when that version is published
  */
-export func hasVersion(db as flatdb.DB, name as string, version as string) {
+export func hasVersion(db as flatdb.DB, name as string, version as string) as bool {
     return flatdb.has($db, versionPtr($name, $version));
 }
 
@@ -518,7 +632,7 @@ export func hasVersion(db as flatdb.DB, name as string, version as string) {
  * @return {json.Value} the version record
  * @throws {Error} when that version does not exist
  */
-export func getVersionJson(db as flatdb.DB, name as string, version as string) {
+export func getVersionJson(db as flatdb.DB, name as string, version as string) as json.Value {
     return flatdb.get($db, versionPtr($name, $version));
 }
 
@@ -532,7 +646,7 @@ export func getVersionJson(db as flatdb.DB, name as string, version as string) {
  * @return {DeckVersion} the version record
  * @throws {Error} when that version does not exist
  */
-export func getVersionRecord(db as flatdb.DB, name as string, version as string) {
+export func getVersionRecord(db as flatdb.DB, name as string, version as string) as DeckVersion {
     def rec as json.Value init getVersionJson($db, $name, $version);
     return DeckVersion{
         version: $version,
@@ -567,7 +681,11 @@ export func getVersionRecord(db as flatdb.DB, name as string, version as string)
  * @param ver {DeckVersion} the version record to store
  * @return {flatdb.DB} a fresh store with the version written
  */
-export func putVersion(db as flatdb.DB, name as string, description as string, ver as DeckVersion) {
+export func putVersion(
+    db as flatdb.DB,
+    name as string,
+    description as string,
+    ver as DeckVersion) as flatdb.DB {
     def out as flatdb.DB init ensureSchema($db);
     if (not flatdb.has($out, deckPtr($name))) {
         def rec as json.Value init json.map();
@@ -655,7 +773,7 @@ func carriedOver(db as flatdb.DB, name as string, ver as DeckVersion) {
  * @return {flatdb.DB} a fresh store without that version
  * @throws {Error} when the version does not exist
  */
-export func removeVersion(db as flatdb.DB, name as string, version as string) {
+export func removeVersion(db as flatdb.DB, name as string, version as string) as flatdb.DB {
     return flatdb.remove($db, versionPtr($name, $version));
 }
 
@@ -669,7 +787,7 @@ export func removeVersion(db as flatdb.DB, name as string, version as string) {
  * @return {flatdb.DB} a fresh store without that deck
  * @throws {Error} when the deck does not exist
  */
-export func removeDeck(db as flatdb.DB, name as string) {
+export func removeDeck(db as flatdb.DB, name as string) as flatdb.DB {
     def out as flatdb.DB init flatdb.remove($db, deckPtr($name));
     if (flatdb.has($out, bindingPtr($name))) {
         $out = flatdb.remove($out, bindingPtr($name));
@@ -689,7 +807,7 @@ export func removeDeck(db as flatdb.DB, name as string) {
  * @param scope {string} the scope, without its "@"
  * @return {flatdb.DB} a fresh store without them
  */
-export func dropDelegations(db as flatdb.DB, scope as string) {
+export func dropDelegations(db as flatdb.DB, scope as string) as flatdb.DB {
     def folded as string init deckname.fold($scope);
     def out as flatdb.DB init $db;
     for (def print in listCiTokens($db)) {
@@ -709,7 +827,7 @@ export func dropDelegations(db as flatdb.DB, scope as string) {
 func notFound(name as string) {
     return Resolution{
         found: false,
-        name: $name,
+        name: deckname.fold($name),
         version: "",
         kind: KIND_TARGZ,
         url: "",
@@ -814,7 +932,10 @@ func recordKind(rec as json.Value) {
  * @param version {string} the version string
  * @return {map of string to string} the version's requirements
  */
-export func versionRequires(db as flatdb.DB, name as string, version as string) {
+export func versionRequires(
+    db as flatdb.DB,
+    name as string,
+    version as string) as map of string to string {
     def out as map of string to string init {};
     def reqPtr as string init versionPtr($name, $version) + "/requires";
     if (not flatdb.has($db, $reqPtr)) {
@@ -835,7 +956,10 @@ export func versionRequires(db as flatdb.DB, name as string, version as string) 
  * @param version {string} the version string
  * @return {map of string to string} the version's engine allowlist
  */
-export func versionEngines(db as flatdb.DB, name as string, version as string) {
+export func versionEngines(
+    db as flatdb.DB,
+    name as string,
+    version as string) as map of string to string {
     def out as map of string to string init {};
     def engPtr as string init versionPtr($name, $version) + "/engines";
     if (not flatdb.has($db, $engPtr)) {
@@ -855,7 +979,7 @@ export func versionEngines(db as flatdb.DB, name as string, version as string) {
  * @param version {string} the version string
  * @return {list of string} the version's keywords
  */
-export func versionKeywords(db as flatdb.DB, name as string, version as string) {
+export func versionKeywords(db as flatdb.DB, name as string, version as string) as list of string {
     def out as list of string init [];
     def at as string init versionPtr($name, $version) + "/keywords";
     if (not flatdb.has($db, $at)) {
@@ -877,7 +1001,10 @@ export func versionKeywords(db as flatdb.DB, name as string, version as string) 
  * @param version {string} the version string
  * @return {list of string} the version's capability set
  */
-export func versionCapabilities(db as flatdb.DB, name as string, version as string) {
+export func versionCapabilities(
+    db as flatdb.DB,
+    name as string,
+    version as string) as list of string {
     def out as list of string init [];
     def capPtr as string init versionPtr($name, $version) + "/capabilities";
     if (not flatdb.has($db, $capPtr)) {
@@ -907,7 +1034,7 @@ func namespacePtr(scope as string) {
  * @param scope {string} the scope name (e.g. "jennifer")
  * @return {bool} true when the scope is registered
  */
-export func hasNamespace(db as flatdb.DB, scope as string) {
+export func hasNamespace(db as flatdb.DB, scope as string) as bool {
     return flatdb.has($db, namespacePtr($scope));
 }
 
@@ -916,7 +1043,7 @@ export func hasNamespace(db as flatdb.DB, scope as string) {
  * @param db {flatdb.DB} the store to read
  * @return {list of string} the registered scopes (empty when none)
  */
-export func listNamespaces(db as flatdb.DB) {
+export func listNamespaces(db as flatdb.DB) as list of string {
     if (not flatdb.has($db, "/namespaces")) {
         def none as list of string init [];
         return $none;
@@ -962,7 +1089,7 @@ export def struct Namespace {
  * @param ns {Namespace} the scope and its owner
  * @return {flatdb.DB} a fresh store with the scope registered
  */
-export func registerNamespace(db as flatdb.DB, ns as Namespace) {
+export func registerNamespace(db as flatdb.DB, ns as Namespace) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/namespaces")) {
         $out = flatdb.set($out, "/namespaces", json.map());
@@ -991,7 +1118,7 @@ export func registerNamespace(db as flatdb.DB, ns as Namespace) {
  * @return {Namespace} the record
  * @throws {Error} when the scope is not registered
  */
-export func getNamespace(db as flatdb.DB, scope as string) {
+export func getNamespace(db as flatdb.DB, scope as string) as Namespace {
     def rec as json.Value init flatdb.get($db, namespacePtr($scope));
     return Namespace{
         scope: deckname.fold($scope),
@@ -1017,7 +1144,11 @@ export func getNamespace(db as flatdb.DB, scope as string) {
  * @param subject {string} the caller's stable subject identifier
  * @return {bool} true when that principal owns the scope
  */
-export func ownsNamespace(db as flatdb.DB, scope as string, provider as string, subject as string) {
+export func ownsNamespace(
+    db as flatdb.DB,
+    scope as string,
+    provider as string,
+    subject as string) as bool {
     if ($provider == "" or $subject == "") {
         return false;
     }
@@ -1050,7 +1181,7 @@ export func ownsNamespace(db as flatdb.DB, scope as string, provider as string, 
  * @return {flatdb.DB} a fresh store without that scope
  * @throws {Error} when the scope is not registered
  */
-export func removeNamespace(db as flatdb.DB, scope as string) {
+export func removeNamespace(db as flatdb.DB, scope as string) as flatdb.DB {
     return flatdb.remove($db, namespacePtr($scope));
 }
 
@@ -1073,13 +1204,16 @@ func refreshPtr(fingerprint as string) {
  *     as captured at login
  * @field orgsCheckedAt {int} when `orgs` was read at login (Unix seconds); absent
  *     reads as 0
+ * @field orgAdmins {list of string} the ids of those organisations the account
+ *     administers, read with them; absent reads as none
  */
 export def struct Refresh {
     subject as string,
     login as string,
     expiresAt as int,
     orgs as map of string to string,
-    orgsCheckedAt as int
+    orgsCheckedAt as int,
+    orgAdmins as list of string
 };
 
 /**
@@ -1089,7 +1223,7 @@ export def struct Refresh {
  * @param rec {Refresh} the identity and expiry it authenticates
  * @return {flatdb.DB} a fresh store with the token recorded
  */
-export func putRefresh(db as flatdb.DB, fingerprint as string, rec as Refresh) {
+export func putRefresh(db as flatdb.DB, fingerprint as string, rec as Refresh) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/refreshTokens")) {
         $out = flatdb.set($out, "/refreshTokens", json.map());
@@ -1104,6 +1238,11 @@ export func putRefresh(db as flatdb.DB, fingerprint as string, rec as Refresh) {
     }
     $rj = json.set($rj, "/orgs", $ids);
     $rj = json.set($rj, "/orgsCheckedAt", $rec.orgsCheckedAt);
+    def admins as json.Value init json.list();
+    for (def id in $rec.orgAdmins) {
+        $admins = json.append($admins, "", $id);
+    }
+    $rj = json.set($rj, "/orgAdmins", $admins);
     return flatdb.set($out, refreshPtr($fingerprint), $rj);
 }
 
@@ -1113,7 +1252,7 @@ export func putRefresh(db as flatdb.DB, fingerprint as string, rec as Refresh) {
  * @param fingerprint {string} the token's fingerprint
  * @return {bool} true when the token is known
  */
-export func hasRefresh(db as flatdb.DB, fingerprint as string) {
+export func hasRefresh(db as flatdb.DB, fingerprint as string) as bool {
     return flatdb.has($db, refreshPtr($fingerprint));
 }
 
@@ -1124,14 +1263,15 @@ export func hasRefresh(db as flatdb.DB, fingerprint as string) {
  * @return {Refresh} the record
  * @throws {Error} when the fingerprint is unknown
  */
-export func getRefresh(db as flatdb.DB, fingerprint as string) {
+export func getRefresh(db as flatdb.DB, fingerprint as string) as Refresh {
     def rec as json.Value init flatdb.get($db, refreshPtr($fingerprint));
     return Refresh{
         subject: recordString($rec, "/subject"),
         login: recordString($rec, "/login"),
         expiresAt: recordInt($rec, "/expiresAt"),
         orgs: recordMap($rec, "/orgs"),
-        orgsCheckedAt: recordInt($rec, "/orgsCheckedAt")
+        orgsCheckedAt: recordInt($rec, "/orgsCheckedAt"),
+        orgAdmins: recordStrings($rec, "/orgAdmins")
     };
 }
 
@@ -1142,7 +1282,7 @@ export func getRefresh(db as flatdb.DB, fingerprint as string) {
  * @param fingerprint {string} the token's fingerprint
  * @return {flatdb.DB} a fresh store without that token
  */
-export func deleteRefresh(db as flatdb.DB, fingerprint as string) {
+export func deleteRefresh(db as flatdb.DB, fingerprint as string) as flatdb.DB {
     if (not hasRefresh($db, $fingerprint)) {
         return $db;
     }
@@ -1157,7 +1297,7 @@ export func deleteRefresh(db as flatdb.DB, fingerprint as string) {
  * @param subject {string} the subject id
  * @return {int} the number of live refresh tokens held by that account
  */
-export func countRefresh(db as flatdb.DB, subject as string) {
+export func countRefresh(db as flatdb.DB, subject as string) as int {
     if (not flatdb.has($db, "/refreshTokens")) {
         return 0;
     }
@@ -1171,6 +1311,45 @@ export func countRefresh(db as flatdb.DB, subject as string) {
 }
 
 /**
+ * Drop an account's oldest refresh tokens (soonest to expire) until it holds at
+ * most `keep`, returning a fresh DB. Called before a new one is recorded, with
+ * `MAX_REFRESH - 1`, so one account cannot grow the table without bound.
+ * @param db {flatdb.DB} the store to edit
+ * @param subject {string} the subject id
+ * @param keep {int} how many to leave
+ * @return {flatdb.DB} a fresh store, or the original when under the cap
+ */
+export func evictOldestRefresh(db as flatdb.DB, subject as string, keep as int) as flatdb.DB {
+    if (not flatdb.has($db, "/refreshTokens")) {
+        return $db;
+    }
+    def held as list of string init [];
+    def expiries as list of int init [];
+    for (def key in flatdb.keys($db, "/refreshTokens")) {
+        def rec as json.Value init flatdb.get($db, refreshPtr($key));
+        if (recordString($rec, "/subject") == $subject) {
+            $held[] = $key;
+            $expiries[] = recordInt($rec, "/expiresAt");
+        }
+    }
+    def out as flatdb.DB init $db;
+    def count as int init len($held);
+    while ($count > $keep) {
+        def oldest as int init 0;
+        for (def i in 1..len($held)) {
+            if (not ($held[$i] == "") and
+                ($held[$oldest] == "" or $expiries[$i] < $expiries[$oldest])) {
+                $oldest = $i;
+            }
+        }
+        $out = flatdb.remove($out, refreshPtr($held[$oldest]));
+        $held[$oldest] = "";
+        $count = $count - 1;
+    }
+    return $out;
+}
+
+/**
  * Forget every refresh token belonging to an account, its sealed forge
  * credential and its forge link, returning a fresh DB. The operator path of
  * specification 8.5.
@@ -1178,7 +1357,7 @@ export func countRefresh(db as flatdb.DB, subject as string) {
  * @param subject {string} the subject id to revoke
  * @return {flatdb.DB} a fresh store without that account's tokens
  */
-export func revokeAccount(db as flatdb.DB, subject as string) {
+export func revokeAccount(db as flatdb.DB, subject as string) as flatdb.DB {
     # A revoked account must not leave a forge token the registry could act with.
     def out as flatdb.DB init deleteForgeLink(deleteForgeToken($db, $subject), $subject);
     if (not flatdb.has($out, "/refreshTokens")) {
@@ -1208,7 +1387,11 @@ func forgeTokenPtr(subject as string) {
  * @param storedAt {int} when it was recorded (Unix seconds)
  * @return {flatdb.DB} a fresh store with the credential recorded
  */
-export func putForgeToken(db as flatdb.DB, subject as string, sealed as string, storedAt as int) {
+export func putForgeToken(
+    db as flatdb.DB,
+    subject as string,
+    sealed as string,
+    storedAt as int) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/forgeTokens")) {
         $out = flatdb.set($out, "/forgeTokens", json.map());
@@ -1225,7 +1408,7 @@ export func putForgeToken(db as flatdb.DB, subject as string, sealed as string, 
  * @param subject {string} the subject id
  * @return {string} the sealed credential, or ""
  */
-export func getForgeToken(db as flatdb.DB, subject as string) {
+export func getForgeToken(db as flatdb.DB, subject as string) as string {
     if (not flatdb.has($db, forgeTokenPtr($subject) + "/sealed")) {
         return "";
     }
@@ -1239,7 +1422,7 @@ export func getForgeToken(db as flatdb.DB, subject as string) {
  * @param subject {string} the subject id
  * @return {flatdb.DB} a fresh store without it
  */
-export func deleteForgeToken(db as flatdb.DB, subject as string) {
+export func deleteForgeToken(db as flatdb.DB, subject as string) as flatdb.DB {
     if (not flatdb.has($db, forgeTokenPtr($subject))) {
         return $db;
     }
@@ -1270,7 +1453,7 @@ func forgeLinkPtr(subject as string) {
  * @param link {ForgeLink} the forge account it maps to
  * @return {flatdb.DB} a fresh store
  */
-export func putForgeLink(db as flatdb.DB, subject as string, link as ForgeLink) {
+export func putForgeLink(db as flatdb.DB, subject as string, link as ForgeLink) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/forgeLinks")) {
         $out = flatdb.set($out, "/forgeLinks", json.map());
@@ -1288,7 +1471,7 @@ export func putForgeLink(db as flatdb.DB, subject as string, link as ForgeLink) 
  * @param subject {string} the identity-provider subject
  * @return {ForgeLink} the link
  */
-export func getForgeLink(db as flatdb.DB, subject as string) {
+export func getForgeLink(db as flatdb.DB, subject as string) as ForgeLink {
     if (not flatdb.has($db, forgeLinkPtr($subject))) {
         return ForgeLink{forgeId: "", forgeLogin: "", linkedAt: 0};
     }
@@ -1306,7 +1489,7 @@ export func getForgeLink(db as flatdb.DB, subject as string) {
  * @param subject {string} the identity-provider subject
  * @return {flatdb.DB} a fresh store
  */
-export func deleteForgeLink(db as flatdb.DB, subject as string) {
+export func deleteForgeLink(db as flatdb.DB, subject as string) as flatdb.DB {
     if (not flatdb.has($db, forgeLinkPtr($subject))) {
         return $db;
     }
@@ -1320,7 +1503,7 @@ export func deleteForgeLink(db as flatdb.DB, subject as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {flatdb.DB} a fresh store without the expired tokens
  */
-export func purgeExpiredRefresh(db as flatdb.DB, now as int) {
+export func purgeExpiredRefresh(db as flatdb.DB, now as int) as flatdb.DB {
     if (not flatdb.has($db, "/refreshTokens")) {
         return $db;
     }
@@ -1338,13 +1521,14 @@ export func purgeExpiredRefresh(db as flatdb.DB, now as int) {
 /**
  * Resolve a deck name and version constraint to the best published version.
  * Returns a Resolution with `found` false when the deck is absent or no
- * published version satisfies the constraint.
+ * published version satisfies the constraint. Its `name` is folded, as names
+ * are recorded and served (specification 2.1).
  * @param db {flatdb.DB} the store to read
  * @param name {string} the deck name
  * @param constraintExpr {string} the version constraint (e.g. "^1.2.0", "*")
  * @return {Resolution} the resolution outcome
  */
-export func resolve(db as flatdb.DB, name as string, constraintExpr as string) {
+export func resolve(db as flatdb.DB, name as string, constraintExpr as string) as Resolution {
     if (not hasDeck($db, $name)) {
         return notFound($name);
     }
@@ -1357,7 +1541,7 @@ export func resolve(db as flatdb.DB, name as string, constraintExpr as string) {
     def v as DeckVersion init getVersionRecord($db, $name, $picked);
     return Resolution{
         found: true,
-        name: $name,
+        name: deckname.fold($name),
         version: $v.version,
         kind: $v.kind,
         url: $v.url,
@@ -1383,7 +1567,7 @@ func bindingPtr(deck as string) {
  * @param b {trustpub.Binding} the binding to record
  * @return {flatdb.DB} a fresh store carrying it
  */
-export func putBinding(db as flatdb.DB, b as trustpub.Binding) {
+export func putBinding(db as flatdb.DB, b as trustpub.Binding) as flatdb.DB {
     # The root is created on first write; readers treat a missing `/publishers`
     # as no bindings.
     def out as flatdb.DB init $db;
@@ -1399,6 +1583,10 @@ export func putBinding(db as flatdb.DB, b as trustpub.Binding) {
     $rec = json.set($rec, "/deck", deckname.fold($b.deck));
     $rec = json.set($rec, "/pending", $b.pending);
     $rec = json.set($rec, "/createdAt", $b.createdAt);
+    $rec = json.set($rec, "/creatorProvider", $b.creatorProvider);
+    $rec = json.set($rec, "/creatorSubject", $b.creatorSubject);
+    $rec = json.set($rec, "/creatorLogin", $b.creatorLogin);
+    $rec = json.set($rec, "/creatorRole", $b.creatorRole);
     return flatdb.set($out, bindingPtr($b.deck), $rec);
 }
 
@@ -1408,7 +1596,7 @@ export func putBinding(db as flatdb.DB, b as trustpub.Binding) {
  * @param deck {string} the deck name
  * @return {bool} true when one is registered
  */
-export func hasBinding(db as flatdb.DB, deck as string) {
+export func hasBinding(db as flatdb.DB, deck as string) as bool {
     return flatdb.has($db, bindingPtr($deck));
 }
 
@@ -1420,7 +1608,7 @@ export func hasBinding(db as flatdb.DB, deck as string) {
  * @param deck {string} the deck name
  * @return {trustpub.Binding} the binding, or a zero value
  */
-export func getBinding(db as flatdb.DB, deck as string) {
+export func getBinding(db as flatdb.DB, deck as string) as trustpub.Binding {
     def out as trustpub.Binding init trustpub.Binding{
         provider: "",
         repositoryId: "",
@@ -1429,7 +1617,11 @@ export func getBinding(db as flatdb.DB, deck as string) {
         refPattern: "",
         deck: deckname.fold($deck),
         pending: false,
-        createdAt: ""
+        createdAt: "",
+        creatorProvider: "",
+        creatorSubject: "",
+        creatorLogin: "",
+        creatorRole: ""
     };
     if (not flatdb.has($db, bindingPtr($deck))) {
         return $out;
@@ -1444,6 +1636,10 @@ export func getBinding(db as flatdb.DB, deck as string) {
         $out.pending = json.asBool($rec, "/pending");
     }
     $out.createdAt = recordString($rec, "/createdAt");
+    $out.creatorProvider = recordString($rec, "/creatorProvider");
+    $out.creatorSubject = recordString($rec, "/creatorSubject");
+    $out.creatorLogin = recordString($rec, "/creatorLogin");
+    $out.creatorRole = recordString($rec, "/creatorRole");
     return $out;
 }
 
@@ -1452,7 +1648,7 @@ export func getBinding(db as flatdb.DB, deck as string) {
  * @param key {string} a binding key, as `Binding.deck` holds it
  * @return {bool} true for `@scope`
  */
-export func isScopeKey(key as string) {
+export func isScopeKey(key as string) as bool {
     return strings.startsWith($key, "@") and not strings.contains($key, "/");
 }
 
@@ -1462,7 +1658,7 @@ export func isScopeKey(key as string) {
  * @param key {string} a binding key
  * @return {string} the folded scope, or ""
  */
-export func bindingScopeOf(key as string) {
+export func bindingScopeOf(key as string) as string {
     if (isScopeKey($key)) {
         return deckname.fold($key[1..len($key)]);
     }
@@ -1470,22 +1666,108 @@ export func bindingScopeOf(key as string) {
 }
 
 /**
+ * Whether a binding key's scope is an organisation scope, under which only a
+ * binding with standing authorises (`trustpub.hasStanding`).
+ * @param db {flatdb.DB} the store to read
+ * @param key {string} a binding key
+ * @return {bool} true for an organisation scope
+ */
+export func isOrgBinding(db as flatdb.DB, key as string) as bool {
+    def scopeName as string init bindingScopeOf(deckname.fold($key));
+    return not ($scopeName == "") and hasNamespace($db, $scopeName) and
+        getNamespace($db, $scopeName).kind == SCOPE_ORG;
+}
+
+/**
  * The binding that authorises trusted publishing of a deck (8.9): the deck's
- * own, else its scope's. A zero `Binding` (empty `repositoryId`) when neither
- * exists.
+ * own, else its scope's. Under an organisation scope a deck binding without
+ * standing (`trustpub.hasStanding`) never overrides the scope's; with no scope
+ * binding it is returned, for the caller to refuse. A zero `Binding` (empty
+ * `repositoryId`) when neither exists.
  * @param db {flatdb.DB} the store to read
  * @param deck {string} the deck name
  * @return {trustpub.Binding} the binding that applies
  */
-export func bindingFor(db as flatdb.DB, deck as string) {
-    if (hasBinding($db, $deck)) {
-        return getBinding($db, $deck);
-    }
+export func bindingFor(db as flatdb.DB, deck as string) as trustpub.Binding {
     def scopeKey as string init "@" + deckname.scopeOf($deck);
-    if (not ($scopeKey == "@") and hasBinding($db, $scopeKey)) {
+    def hasScope as bool init not ($scopeKey == "@") and hasBinding($db, $scopeKey);
+    if (hasBinding($db, $deck)) {
+        def own as trustpub.Binding init getBinding($db, $deck);
+        if (not $hasScope or trustpub.hasStanding($own, isOrgBinding($db, $deck))) {
+            return $own;
+        }
+    }
+    if ($hasScope) {
         return getBinding($db, $scopeKey);
     }
     return getBinding($db, $deck);
+}
+
+/**
+ * Whether any binding could authorise a token for this repository: one for the
+ * provider and repository id, with standing, and not a pending one that
+ * expired. Asked before any forge call of a trusted publish (8.9), so a token
+ * for a repository nobody bound costs the registry nothing.
+ * @param db {flatdb.DB} the store to read
+ * @param provider {string} the token's provider
+ * @param repositoryId {string} the token's repository id
+ * @param now {int} the current time (Unix seconds)
+ * @return {bool} true when one may
+ */
+export func isBoundRepository(
+    db as flatdb.DB,
+    provider as string,
+    repositoryId as string,
+    now as int) as bool {
+    if ($repositoryId == "") {
+        return false;
+    }
+    for (def key in listBindings($db)) {
+        def b as trustpub.Binding init getBinding($db, ptrUnescape($key));
+        if ($b.repositoryId == $repositoryId and $b.provider == $provider and
+            not trustpub.pendingExpired($b, $now) and
+            trustpub.hasStanding($b, isOrgBinding($db, $b.deck))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * The binding keys under a scope, its own `@scope` one included
+ * (`MAX_BINDINGS`).
+ * @param db {flatdb.DB} the store to read
+ * @param scope {string} the folded scope, without `@`
+ * @return {list of string} the keys
+ */
+export func bindingsIn(db as flatdb.DB, scope as string) as list of string {
+    def out as list of string init [];
+    for (def key in listBindings($db)) {
+        def k as string init ptrUnescape($key);
+        if (bindingScopeOf($k) == $scope) {
+            $out[] = $k;
+        }
+    }
+    return $out;
+}
+
+/**
+ * Drop every pending binding that expired unused (`trustpub.PENDING_TTL_SECONDS`),
+ * returning a fresh DB. Called before a binding is written, so expired ones do
+ * not count against `MAX_BINDINGS`.
+ * @param db {flatdb.DB} the store to edit
+ * @param now {int} the current time (Unix seconds)
+ * @return {flatdb.DB} a fresh store without them
+ */
+export func purgeExpiredPending(db as flatdb.DB, now as int) as flatdb.DB {
+    def out as flatdb.DB init $db;
+    for (def key in listBindings($db)) {
+        def b as trustpub.Binding init getBinding($db, ptrUnescape($key));
+        if (trustpub.pendingExpired($b, $now)) {
+            $out = removeBinding($out, ptrUnescape($key));
+        }
+    }
+    return $out;
 }
 
 /**
@@ -1495,7 +1777,7 @@ export func bindingFor(db as flatdb.DB, deck as string) {
  * @param deck {string} the deck name
  * @return {flatdb.DB} a fresh store without it
  */
-export func removeBinding(db as flatdb.DB, deck as string) {
+export func removeBinding(db as flatdb.DB, deck as string) as flatdb.DB {
     if (not hasBinding($db, $deck)) {
         return $db;
     }
@@ -1507,7 +1789,7 @@ export func removeBinding(db as flatdb.DB, deck as string) {
  * @param db {flatdb.DB} the store to read
  * @return {list of string} the deck names
  */
-export func listBindings(db as flatdb.DB) {
+export func listBindings(db as flatdb.DB) as list of string {
     if (not flatdb.has($db, "/publishers")) {
         def none as list of string init [];
         return $none;
@@ -1526,7 +1808,11 @@ export func listBindings(db as flatdb.DB) {
  * @return {flatdb.DB} a fresh store with the flag set
  * @throws {Error} when that version does not exist
  */
-export func setYanked(db as flatdb.DB, name as string, version as string, yanked as bool) {
+export func setYanked(
+    db as flatdb.DB,
+    name as string,
+    version as string,
+    yanked as bool) as flatdb.DB {
     def rec as json.Value init getVersionJson($db, $name, $version);
     $rec = json.set($rec, "/yanked", $yanked);
     return flatdb.set($db, versionPtr($name, $version), $rec);
@@ -1540,7 +1826,7 @@ export func setYanked(db as flatdb.DB, name as string, version as string, yanked
  * @param version {string} the version string
  * @return {bool} true when the version is withdrawn
  */
-export func isYanked(db as flatdb.DB, name as string, version as string) {
+export func isYanked(db as flatdb.DB, name as string, version as string) as bool {
     # Read the flag directly; building the whole record cost a third of every
     # listing.
     def ptr as string init versionPtr($name, $version) + "/yanked";
@@ -1586,7 +1872,11 @@ func numericId(s as string) {
  * @param p {Provenance} what the forge reported at publish
  * @return {flatdb.DB} a fresh store
  */
-export func putProvenance(db as flatdb.DB, name as string, version as string, p as Provenance) {
+export func putProvenance(
+    db as flatdb.DB,
+    name as string,
+    version as string,
+    p as Provenance) as flatdb.DB {
     def rec as json.Value init getVersionJson($db, $name, $version);
     if (numericId($p.repoId)) {
         $rec = json.set($rec, "/repoId", convert.toInt($p.repoId));
@@ -1615,7 +1905,7 @@ func idField(rec as json.Value, field as string) {
  * @param version {string} the version string
  * @return {Provenance} the recorded ids and label
  */
-export func provenanceOf(db as flatdb.DB, name as string, version as string) {
+export func provenanceOf(db as flatdb.DB, name as string, version as string) as Provenance {
     def rec as json.Value init getVersionJson($db, $name, $version);
     return Provenance{
         repoId: idField($rec, "/repoId"),
@@ -1634,7 +1924,11 @@ export func provenanceOf(db as flatdb.DB, name as string, version as string) {
  * @param ownerId {string} its owner now
  * @return {string} that earlier version, or ""
  */
-export func ownerChangeOf(db as flatdb.DB, name as string, repoId as string, ownerId as string) {
+export func ownerChangeOf(
+    db as flatdb.DB,
+    name as string,
+    repoId as string,
+    ownerId as string) as string {
     if ($repoId == "" or $ownerId == "" or not hasDeck($db, $name)) {
         return "";
     }
@@ -1656,7 +1950,7 @@ export func ownerChangeOf(db as flatdb.DB, name as string, repoId as string, own
  * @param name {string} the deck name
  * @return {list of string} the version strings that are not yanked
  */
-export func listLiveVersions(db as flatdb.DB, name as string) {
+export func listLiveVersions(db as flatdb.DB, name as string) as list of string {
     def out as list of string init [];
     for (def v in listVersions($db, $name)) {
         if (not isYanked($db, $name, $v)) {
@@ -1680,7 +1974,7 @@ func ciTokenPtr(fingerprint as string) {
  * @param t {citoken.Token} the token record (its fingerprint, never the token)
  * @return {flatdb.DB} a fresh store carrying it
  */
-export func putCiToken(db as flatdb.DB, t as citoken.Token) {
+export func putCiToken(db as flatdb.DB, t as citoken.Token) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/ciTokens")) {
         $out = flatdb.set($out, "/ciTokens", json.map());
@@ -1705,7 +1999,7 @@ export func putCiToken(db as flatdb.DB, t as citoken.Token) {
  * @param fingerprint {string} the token's SHA-256
  * @return {citoken.Token} the record, or a zero value
  */
-export func getCiToken(db as flatdb.DB, fingerprint as string) {
+export func getCiToken(db as flatdb.DB, fingerprint as string) as citoken.Token {
     def out as citoken.Token init citoken.Token{
         fingerprint: "",
         name: "",
@@ -1739,7 +2033,7 @@ export func getCiToken(db as flatdb.DB, fingerprint as string) {
  * @param fingerprint {string} the token to drop
  * @return {flatdb.DB} a fresh store without it
  */
-export func deleteCiToken(db as flatdb.DB, fingerprint as string) {
+export func deleteCiToken(db as flatdb.DB, fingerprint as string) as flatdb.DB {
     if (not flatdb.has($db, ciTokenPtr($fingerprint))) {
         return $db;
     }
@@ -1751,7 +2045,7 @@ export func deleteCiToken(db as flatdb.DB, fingerprint as string) {
  * @param db {flatdb.DB} the store to read
  * @return {list of string} the fingerprints
  */
-export func listCiTokens(db as flatdb.DB) {
+export func listCiTokens(db as flatdb.DB) as list of string {
     if (not flatdb.has($db, "/ciTokens")) {
         def none as list of string init [];
         return $none;
@@ -1767,7 +2061,7 @@ export func listCiTokens(db as flatdb.DB) {
  * @param now {string} the time (Unix seconds as text)
  * @return {flatdb.DB} a fresh store with the stamp updated
  */
-export func touchCiToken(db as flatdb.DB, fingerprint as string, now as string) {
+export func touchCiToken(db as flatdb.DB, fingerprint as string, now as string) as flatdb.DB {
     if (not flatdb.has($db, ciTokenPtr($fingerprint))) {
         return $db;
     }
@@ -1787,7 +2081,7 @@ export func touchCiToken(db as flatdb.DB, fingerprint as string, now as string) 
  * @param readme {string} the file's contents ("" clears it)
  * @return {flatdb.DB} a fresh store carrying it
  */
-export func putReadme(db as flatdb.DB, name as string, readme as string) {
+export func putReadme(db as flatdb.DB, name as string, readme as string) as flatdb.DB {
     if (not flatdb.has($db, deckPtr($name))) {
         return $db;
     }
@@ -1802,7 +2096,7 @@ export func putReadme(db as flatdb.DB, name as string, readme as string) {
  * @param name {string} the deck name
  * @return {string} the README source, unrendered and unescaped
  */
-export func getReadme(db as flatdb.DB, name as string) {
+export func getReadme(db as flatdb.DB, name as string) as string {
     if (not flatdb.has($db, deckPtr($name))) {
         return "";
     }
@@ -1820,7 +2114,7 @@ export func getReadme(db as flatdb.DB, name as string) {
  * @return {flatdb.DB} a fresh store with the record set or cleared
  * @throws {Error} when the deck does not exist
  */
-export func setMovedTo(db as flatdb.DB, name as string, target as string) {
+export func setMovedTo(db as flatdb.DB, name as string, target as string) as flatdb.DB {
     def rec as json.Value init flatdb.get($db, deckPtr($name));
     if ($target == "") {
         if (json.has($rec, "/movedTo")) {
@@ -1838,7 +2132,7 @@ export func setMovedTo(db as flatdb.DB, name as string, target as string) {
  * @param name {string} the deck name
  * @return {string} the folded name of the deck it moved to, or ""
  */
-export func movedTo(db as flatdb.DB, name as string) {
+export func movedTo(db as flatdb.DB, name as string) as string {
     def ptr as string init deckPtr($name) + "/movedTo";
     if (not flatdb.has($db, $ptr)) {
         return "";
@@ -1853,7 +2147,7 @@ export func movedTo(db as flatdb.DB, name as string) {
  * @param name {string} the deck moved to
  * @return {list of string} the decks that moved to it
  */
-export func movedInto(db as flatdb.DB, name as string) {
+export func movedInto(db as flatdb.DB, name as string) as list of string {
     def folded as string init deckname.fold($name);
     def out as list of string init [];
     for (def deck in listDecks($db)) {
@@ -1872,7 +2166,7 @@ export func movedInto(db as flatdb.DB, name as string) {
  * @param name {string} the deck
  * @return {list of string} the earlier names, empty when none moved here
  */
-export func movedFrom(db as flatdb.DB, name as string) {
+export func movedFrom(db as flatdb.DB, name as string) as list of string {
     return lists.sort(movedInto($db, $name));
 }
 
@@ -1891,7 +2185,7 @@ export func movedFrom(db as flatdb.DB, name as string) {
  * @return {flatdb.DB} a fresh store, or the original when nothing changed
  * @throws {Error} when the scope is not registered
  */
-export func addCoOwner(db as flatdb.DB, scope as string, subject as string) {
+export func addCoOwner(db as flatdb.DB, scope as string, subject as string) as flatdb.DB {
     def ns as Namespace init getNamespace($db, $scope);
     if ($subject == "" or $ns.subject == "" or $ns.subject == $subject) {
         return $db;
@@ -1920,7 +2214,7 @@ export func addCoOwner(db as flatdb.DB, scope as string, subject as string) {
  * @return {flatdb.DB} a fresh store, or the original when nothing changed
  * @throws {Error} when the scope is not registered
  */
-export func removeCoOwner(db as flatdb.DB, scope as string, subject as string) {
+export func removeCoOwner(db as flatdb.DB, scope as string, subject as string) as flatdb.DB {
     def ns as Namespace init getNamespace($db, $scope);
     def kept as list of string init [];
     def found as bool init false;
@@ -1946,7 +2240,7 @@ export func removeCoOwner(db as flatdb.DB, scope as string, subject as string) {
  * @param scope {string} the scope
  * @return {list of string} the subject ids
  */
-export func ownersOf(db as flatdb.DB, scope as string) {
+export func ownersOf(db as flatdb.DB, scope as string) as list of string {
     def out as list of string init [];
     if (not hasNamespace($db, $scope)) {
         return $out;
@@ -2013,7 +2307,7 @@ func holderOf(path as string) {
  * @throws {Error} kind "store" when the lock could not be taken: held past the
  *   5 s wait, or not creatable at all
  */
-export func lock(dbPath as string) {
+export func lock(dbPath as string) as Lock {
     try {
         def held as flatdb.Lock init flatdb.lock($dbPath);
         return Lock{path: $held.path, holder: $held.holder};
@@ -2033,7 +2327,7 @@ export func lock(dbPath as string) {
  * @param dbPath {string} the database the lock guards
  * @return {string} the holder label, or "" when unlocked
  */
-export func lockHolder(dbPath as string) {
+export func lockHolder(dbPath as string) as string {
     return holderOf(lockPathFor($dbPath));
 }
 
@@ -2042,9 +2336,9 @@ export func lockHolder(dbPath as string) {
  * broken and re-taken) leaves it alone.
  * @param held {Lock} the lock returned by `lock`
  */
-export func unlock(held as Lock) {
+export func unlock(held as Lock) as null {
     flatdb.unlock(flatdb.Lock{path: $held.path, holder: $held.holder});
-    return null;
+    return;
 }
 
 # --- lookup counts -----------------------------------------------------------
@@ -2063,7 +2357,7 @@ func statsPtr(name as string) {
  * @param name {string} the deck name
  * @return {json.Value} the record, possibly empty
  */
-export func getStats(db as flatdb.DB, name as string) {
+export func getStats(db as flatdb.DB, name as string) as json.Value {
     if (not flatdb.has($db, statsPtr($name))) {
         return json.map();
     }
@@ -2077,7 +2371,7 @@ export func getStats(db as flatdb.DB, name as string) {
  * @param rec {json.Value} the record to store
  * @return {flatdb.DB} a fresh store
  */
-export func putStats(db as flatdb.DB, name as string, rec as json.Value) {
+export func putStats(db as flatdb.DB, name as string, rec as json.Value) as flatdb.DB {
     def out as flatdb.DB init $db;
     if (not flatdb.has($out, "/stats")) {
         $out = flatdb.set($out, "/stats", json.map());
@@ -2092,7 +2386,7 @@ export func putStats(db as flatdb.DB, name as string, rec as json.Value) {
  * @param name {string} the deck name
  * @return {list of string} the unyanked versions, highest first
  */
-export func listLiveVersionsDescending(db as flatdb.DB, name as string) {
+export func listLiveVersionsDescending(db as flatdb.DB, name as string) as list of string {
     def out as list of string init [];
     for (def v in listVersionsDescending($db, $name)) {
         if (not isYanked($db, $name, $v)) {

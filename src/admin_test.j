@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for admin.j. Run with:
 #
@@ -11,6 +11,8 @@
 
 use testing;
 use json;
+use strings;
+use convert;
 import "./policy/firstcome.j" as firstcome;
 import "./identity.j" as identity;
 
@@ -533,7 +535,8 @@ func testRevokeDropsThatAccountsRefreshTokens() {
             login: "alice",
             expiresAt: 1800000000,
             orgs: {},
-            orgsCheckedAt: 0
+            orgsCheckedAt: 0,
+            orgAdmins: []
         });
     $db = store.putRefresh(
         $db,
@@ -543,7 +546,8 @@ func testRevokeDropsThatAccountsRefreshTokens() {
             login: "bob",
             expiresAt: 1800000000,
             orgs: {},
-            orgsCheckedAt: 0
+            orgsCheckedAt: 0,
+            orgAdmins: []
         });
     def r as AdminResult init dispatch($db, ["deckadmin", "revoke", "42"]);
     testing.assertTrue($r.ok);
@@ -791,7 +795,8 @@ func testAReservedScopeCannotBeClaimed() {
         id: "1",
         login: "admin",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def out as scope.ClaimResult init scope.claim($db, firstcome.policy(), $who, "admin", [], NOW);
     testing.assertFalse($out.allowed);
@@ -879,7 +884,8 @@ func testACoOwnerMayWriteUnderTheScope() {
         id: "2000",
         login: "bob",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertTrue(scope.authorise($db, $bob, "acme").allowed);
     # and the owner still can
@@ -888,7 +894,8 @@ func testACoOwnerMayWriteUnderTheScope() {
         id: "1000",
         login: "alice",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertTrue(scope.authorise($db, $alice, "acme").allowed);
 }
@@ -907,7 +914,8 @@ func testAStrangerStillCannot() {
         id: "3000",
         login: "eve",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertFalse(scope.authorise($db, $eve, "acme").allowed);
 }
@@ -921,7 +929,8 @@ func testACoOwnerOfAnotherProviderIsNotAMatch() {
         id: "2000",
         login: "bob",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertFalse(scope.authorise($db, $elsewhere, "acme").allowed);
 }
@@ -959,7 +968,8 @@ func testRemovingACoOwnerRevokesTheirWrite() {
         id: "2000",
         login: "bob",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertFalse(scope.authorise($db, $bob, "acme").allowed);
     testing.assertEqual(len(store.ownersOf($db, "acme")), 1);
@@ -1147,7 +1157,7 @@ func testRemovingADeckRemovesItsTrustedPublisher() {
     testing.assertFalse(store.hasBinding($r.db, "@acme/ansi"));
 }
 
-# --- audit fixes (2026-10-26) ------------------------------------------------
+# --- ownership and providers --------------------------------------------------
 
 func testRegrantingToTheSameOwnerKeepsTheCoOwners() {
     def db as flatdb.DB init dispatch(owned(), ["deckadmin", "add-owner", "acme", "2000"]).db;
@@ -1519,4 +1529,39 @@ func testTheHelpNamesMoveAndUnmove() {
     def r as args.Result init parse(["deckadmin", "--help"]);
     testing.assertContains($r.helpText, "move");
     testing.assertContains($r.helpText, "unmove");
+}
+
+# --- H1, H5 -------------------------------------------------------------------
+
+func testAnOperatorsBindingIsRecordedAsTheOperators() {
+    # it stands under an organisation scope too (8.9)
+    def b as trustpub.Binding init store.getBinding(trusted().db, "@acme/ansi");
+    testing.assertEqual($b.creatorRole, trustpub.ROLE_OPERATOR);
+    testing.assertTrue(trustpub.hasStanding($b, true));
+}
+
+func testTheCoOwnerCapHoldsForTheOperatorToo() {
+    def db as flatdb.DB init owned();
+    for (def i in 0..store.MAX_CO_OWNERS) {
+        $db = dispatch($db, ["deckadmin", "add-owner", "acme", convert.toString(2000 + $i)]).db;
+    }
+    def r as AdminResult init dispatch($db, ["deckadmin", "add-owner", "acme", "9999"]);
+    testing.assertFalse($r.ok);
+    testing.assertContains($r.message, "co-owners");
+}
+
+func testTheVersionCapHoldsForTheOperatorToo() {
+    # jvc refuses a record past MAX_VERSIONS
+    def items as list of string init [];
+    for (def i in 0..store.MAX_VERSIONS) {
+        $items[] = '"0.0.' + convert.toString($i + 100) + '":{}';
+    }
+    def rec as json.Value init json.decode(
+        '{"name":"@acme/ansi","description":"","versions":{' + strings.join($items, ",") + '}}');
+    def db as flatdb.DB init flatdb.set(store.ensureSchema(owned()), "/decks/@acme~1ansi", $rec);
+    def r as AdminResult init dispatch(
+        $db,
+        gitAdd("@acme/ansi", "9.0.0", "https://github.com/acme/ansi"));
+    testing.assertFalse($r.ok);
+    testing.assertContains($r.message, "versions");
 }

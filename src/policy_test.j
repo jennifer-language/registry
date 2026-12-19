@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for policy.j, the shared interface. Run with:
 #
@@ -46,3 +46,10 @@ func testReservedDenialNamesTheScope() {
     testing.assertContains($d.reason, "operator");
 }
 
+func testARefusalCarriesACodeNotJustText() {
+    # M4b: callers decide by code; the reason is for the reader
+    testing.assertEqual(reservedDenial("admin").code, RESERVED);
+    testing.assertFalse(reservedDenial("admin").allowed);
+    testing.assertEqual(deny("no").code, DENIED);
+    testing.assertEqual(allow("yes").code, "");
+}

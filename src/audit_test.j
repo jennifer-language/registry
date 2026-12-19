@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for audit.j. Run with:
 #
@@ -12,6 +12,7 @@
 use testing;
 use maps;
 use fs;
+use strings;
 
 func testLevelsFallBackToInfo() {
     testing.assertEqual(levelOf(""), INFO);
@@ -371,4 +372,22 @@ func testAMoveAndItsClearingAreWarnings() {
     def cleared as Event init deckMoved("@jennifer/slack", "@deckyard/slack", "", false);
     testing.assertEqual($cleared.level, WARN);
     testing.assertEqual($cleared.message, "deck move cleared");
+}
+
+func testEveryFieldIsCutBeforeItIsWritten() {
+    # H4: 20 refused publishes of 63 KB each grew the log by 1.1 MB
+    def dir as string init fs.makeTempDir("", "jvc-audit");
+    def path as string init $dir + "/registry.log";
+    def sink as Sink init open("info", "logfmt", $path, false);
+    def huge as string init strings.replicate("x", 63000);
+    write($sink, publishAttempt("", $huge, $huge, "refused", 401, 1, 0));
+    def written as string init fs.readString($path);
+    testing.assertTrue(len($written) < 2 * MAX_FIELD_TEXT + 400);
+    testing.assertContains($written, strings.replicate("x", MAX_FIELD_TEXT) + "...");
+    fs.removeAll($dir);
+}
+
+func testAShortFieldIsWrittenWhole() {
+    def ev as Event init cleaned(publishRefused("no", 401));
+    testing.assertEqual($ev.fields["reason"], "no");
 }

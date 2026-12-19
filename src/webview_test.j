@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for webview.j. Run with:
 #
@@ -371,6 +371,21 @@ func testAReadmeShowsItsTextExactlyOnce() {
     testing.assertContains($out, "<blockquote>");
 }
 
+func testAReadmeImageIsALinkNotALoad() {
+    # an image from the publisher's host would report every reader to it
+    def out as string init readmeSection(
+        withReadme('![chart *x*](https://t.example/a.png "T") ![](https://t.example/e.png)\n\n' +
+            '[![build](https://ci.example/b.svg)](https://ci.example/run)\n'),
+        "@acme/tool");
+    testing.assertFalse(strings.contains($out, "<img"));
+    testing.assertContains($out, '<a href="https://t.example/a.png" title="T">chart x</a>');
+    testing.assertContains($out, '<a href="https://t.example/e.png">https://t.example/e.png</a>');
+    # inside a link the alt text stands alone: a link may not hold another
+    testing.assertContains($out, '<a href="https://ci.example/run">build</a>');
+    testing.assertContains(contentSecurityPolicy(), "img-src 'self' data:;");
+    testing.assertFalse(strings.contains(contentSecurityPolicy(), "https:"));
+}
+
 func testRenderingKeepsMarkdownIntact() {
     def out as string init readmeSection(
         withReadme("# H\n\n- one\n- two\n\n`code`\n\n[link](https://example.com)\n"),
@@ -598,8 +613,8 @@ func testEveryPageHeadAdvertisesTheFeed() {
                 'title="Jennifer registry: new and updated decks" href="/feed.atom">');
         testing.assertContains($head, 'type="application/rss+xml"');
     }
-    # The header carries a feed icon on every page; the home page no longer
-    # repeats the feed links as a sentence.
+    # The header carries a feed icon on every page; the home page does not
+    # repeat the feed links as a sentence.
     for (def body in [home(emptyDb(), NOW).body, notFound("gone").body]) {
         testing.assertContains($body, '<a class="feed" href="/feed.atom"');
     }
@@ -799,13 +814,28 @@ func testSearchPagesKeepTheQueryEscaped() {
     testing.assertContains($page.body, 'href="/search?q=router&amp;size=100&amp;page=1"');
 }
 
-func testThePageParameterIsForgiving() {
+func testAMalformedPageParameterIsRefusedNotReadAsOne() {
+    # absent is the first page; anything but a whole number in range is a 400
     testing.assertEqual(pageNumber(""), 1);
     testing.assertEqual(pageNumber("3"), 3);
-    testing.assertEqual(pageNumber("0"), 1);
-    testing.assertEqual(pageNumber("-2"), 1);
-    testing.assertEqual(pageNumber("2x"), 1);
-    testing.assertEqual(pageNumber("99999999999999999999"), 1);
+    testing.assertEqual(pageNumber("999999"), 999999);
+    for (def bad in [
+        "0",
+        "-2",
+        "2x",
+        "abc",
+        " 1",
+        "1.0",
+        "1000000",
+        "99999999",
+        "99999999999999999999"
+    ]) {
+        testing.assertEqual(pageNumber($bad), 0);
+    }
+    def page as Page init badRequest(PAGE_PROBLEM + ' <b>"x"</b>');
+    testing.assertEqual($page.status, 400);
+    testing.assertContains($page.body, "page must be a whole number from 1 to 999999");
+    testing.assertFalse(strings.contains($page.body, "<b>"));
 }
 
 func testThePolicyAdmitsOnlyTheThemeScript() {
@@ -876,10 +906,12 @@ func testAPageSizeIsOneOfTheFixedChoices() {
     testing.assertEqual(pageSize("10"), 10);
     testing.assertEqual(pageSize("100"), 100);
     testing.assertEqual(pageSize(""), DEFAULT_PAGE_SIZE);
-    testing.assertEqual(pageSize("7"), DEFAULT_PAGE_SIZE);
-    testing.assertEqual(pageSize("010"), DEFAULT_PAGE_SIZE);
-    testing.assertEqual(pageSize("1000"), DEFAULT_PAGE_SIZE);
-    testing.assertEqual(pageSize("-25"), DEFAULT_PAGE_SIZE);
+    testing.assertEqual(pageSize("7"), 0);
+    testing.assertEqual(pageSize("010"), 0);
+    testing.assertEqual(pageSize("1000"), 0);
+    testing.assertEqual(pageSize("abc"), 0);
+    testing.assertEqual(pageSize(" 25"), 0);
+    testing.assertEqual(pageSize("-25"), 0);
 }
 
 # The default size keeps the plain URLs a listing had before sizes existed.
@@ -955,4 +987,37 @@ func testTheDeckMovedToNamesWhereItCameFrom() {
     # the old page and an unmoved one say nothing of the kind
     testing.assertFalse(strings.contains(deck(movedDb(), "@acme/routeros", NOW).body, "Formerly"));
     testing.assertFalse(strings.contains(deck(seeded(), "@acme/routeros", NOW).body, "Formerly"));
+}
+
+# --- a README cannot take its page down (H2) ----------------------------------
+
+func testAReadmePastTheCapIsNotRendered() {
+    # one recorded before the cap: shown as a notice, never parsed
+    def out as string init readmeSection(withReadme(strings.replicate("*a ", 30000)), "@acme/tool");
+    testing.assertContains($out, "too large to display");
+    testing.assertFalse(strings.contains($out, "<em>"));
+}
+
+func testAReadmeTheRendererRefusesIsANoticeNotA500() {
+    # nesting past the renderer's depth cap throws kind "limit"
+    def out as string init readmeHtml(strings.replicate(">", 500) + " deep\n");
+    testing.assertContains($out, "too large to display");
+}
+
+func testTheDeckPageTakesItsReadmeRendered() {
+    def db as flatdb.DB init withReadme("# Title\n");
+    def page as Page init deckWith($db, "@acme/tool", NOW, "<h2>Readme</h2>cached");
+    testing.assertContains($page.body, "cached");
+    testing.assertFalse(strings.contains($page.body, "<h1>Title</h1>"));
+    testing.assertContains(deck($db, "@acme/tool", NOW).body, "<h1>Title</h1>");
+}
+
+func testASlowReadmeIsStoppedAndNotShown() {
+    # a 64 KiB run of `[a](` rendered for 57 s on 2026-12-06
+    def started as int init time.unixMilliseconds(time.now());
+    def out as string init readmeHtmlWithin(strings.replicate("[a](", 16384), 300);
+    def took as int init time.unixMilliseconds(time.now()) - $started;
+    testing.assertContains($out, "too large to display");
+    testing.assertTrue($took < 3000);
+    testing.assertContains(readmeHtmlWithin("# Hi\n", 2000), "<h1>Hi</h1>");
 }

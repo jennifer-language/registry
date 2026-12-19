@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The policy interface: what a deployment permits.
@@ -27,15 +27,27 @@
 
 use strings;
 
+/** A refusal's `code`: the policy, or the caller's standing, does not allow it. */
+export def const DENIED as string init "denied";
+/** A refusal's `code`: the name is reserved by the deployment. */
+export def const RESERVED as string init "reserved";
+/** A refusal's `code`: the name is already held (by the caller or another account). */
+export def const HELD as string init "held";
+/** A refusal's `code`: the name is outside the grammar. */
+export def const INVALID as string init "invalid";
+
 /**
  * An answer, with its reason. The specification requires a refusal to name its
- * cause.
+ * cause. A caller decides by `code`, never by the reason's text.
  * @field allowed {bool} whether the action is permitted
  * @field reason {string} why, phrased for the person who will read it
+ * @field code {string} "" when allowed; else `DENIED`, `RESERVED`, `HELD` or
+ *     `INVALID`
  */
 export def struct Decision {
     allowed as bool,
-    reason as string
+    reason as string,
+    code as string
 };
 
 /**
@@ -54,17 +66,17 @@ export def struct Policy {
  * @param reason {string} why it was allowed
  * @return {Decision} an allowing decision
  */
-export func allow(reason as string) {
-    return Decision{allowed: true, reason: $reason};
+export func allow(reason as string) as Decision {
+    return Decision{allowed: true, reason: $reason, code: ""};
 }
 
 /**
- * Refuse, with a reason the caller can be shown.
+ * Refuse, with a reason the caller can be shown (code `DENIED`).
  * @param reason {string} why it was refused
  * @return {Decision} a refusing decision
  */
-export func deny(reason as string) {
-    return Decision{allowed: false, reason: $reason};
+export func deny(reason as string) as Decision {
+    return Decision{allowed: false, reason: $reason, code: DENIED};
 }
 
 /**
@@ -74,7 +86,7 @@ export func deny(reason as string) {
  * @param reserved {list of string} the deployment's reserved names
  * @return {bool} true when the scope is reserved
  */
-export func isReserved(scope as string, reserved as list of string) {
+export func isReserved(scope as string, reserved as list of string) as bool {
     def want as string init strings.lower(strings.trim($scope));
     for (def name in $reserved) {
         if (strings.lower(strings.trim($name)) == $want) {
@@ -85,11 +97,15 @@ export func isReserved(scope as string, reserved as list of string) {
 }
 
 /**
- * The refusal every policy gives for a reserved scope.
+ * The refusal every policy gives for a reserved scope (code `RESERVED`).
  * @param scope {string} the scope being asked for
  * @return {Decision} a refusing decision naming the cause
  */
-export func reservedDenial(scope as string) {
-    return deny("the scope @" + $scope + " is reserved; ask an operator");
+export func reservedDenial(scope as string) as Decision {
+    return Decision{
+        allowed: false,
+        reason: "the scope @" + $scope + " is reserved; ask an operator",
+        code: RESERVED
+    };
 }
 

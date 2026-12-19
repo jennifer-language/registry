@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The operational log of both binaries.
@@ -83,7 +83,7 @@ export def struct Sink {
  * A sink that writes nothing, for defaults and tests.
  * @return {Sink} a sink with neither half enabled
  */
-export func silent() {
+export func silent() as Sink {
     return Sink{
         console: log.new("text", INFO),
         hasConsole: false,
@@ -99,12 +99,13 @@ export func silent() {
  * The id a request is logged under: Cloudflare's `cf-ray` when it has the
  * shape Cloudflare gives it (letters, digits and `-`, at most 64), so the id
  * `jvc` prints for a Cloudflare error page finds the registry's lines; else
- * the generated fallback. Pure.
- * @param cfRay {string} the `cf-ray` request header, or ""
+ * the generated fallback. Pure. The caller passes `cf-ray` only from a
+ * trusted proxy, and keys nothing but log lines by the result.
+ * @param cfRay {string} the `cf-ray` request header from a trusted proxy, or ""
  * @param fallback {string} a freshly generated id
  * @return {string} the id
  */
-export func requestIdOf(cfRay as string, fallback as string) {
+export func requestIdOf(cfRay as string, fallback as string) as string {
     def ray as string init strings.trim($cfRay);
     if ($ray == "" or len($ray) > 64) {
         return $fallback;
@@ -125,7 +126,7 @@ export func requestIdOf(cfRay as string, fallback as string) {
  * @param requestId {string} the request's id
  * @return {Sink} a copy carrying the id
  */
-export func withRequest(sink as Sink, requestId as string) {
+export func withRequest(sink as Sink, requestId as string) as Sink {
     def out as Sink init $sink;
     $out.requestId = $requestId;
     return $out;
@@ -137,7 +138,7 @@ export func withRequest(sink as Sink, requestId as string) {
  * @param level {string} the configured level
  * @return {string} one of "debug", "info", "warn", "error"
  */
-export func levelOf(level as string) {
+export func levelOf(level as string) as string {
     def want as string init strings.lower(strings.trim($level));
     if ($want == DEBUG or $want == INFO or $want == WARN or $want == ERROR) {
         return $want;
@@ -151,7 +152,7 @@ export func levelOf(level as string) {
  * @param format {string} the configured format
  * @return {string} one of "text", "logfmt", "json"
  */
-export func formatOf(format as string) {
+export func formatOf(format as string) as string {
     def want as string init strings.lower(strings.trim($format));
     if ($want == "logfmt" or $want == "json") {
         return $want;
@@ -171,7 +172,7 @@ export func formatOf(format as string) {
  * @param console {bool} whether to also write to standard output
  * @return {Sink} the sink, with `fileError` set when the path could not be opened
  */
-export func open(level as string, format as string, path as string, console as bool) {
+export func open(level as string, format as string, path as string, console as bool) as Sink {
     def lvl as string init levelOf($level);
     def fmt as string init formatOf($format);
     def out as Sink init Sink{
@@ -200,7 +201,7 @@ export func open(level as string, format as string, path as string, console as b
  * @param sink {Sink} the sink to describe
  * @return {string} e.g. "console and data/registry.log", or "nowhere"
  */
-export func describe(sink as Sink) {
+export func describe(sink as Sink) as string {
     def parts as list of string init [];
     if ($sink.hasConsole) {
         $parts[] = "console";
@@ -223,7 +224,7 @@ export func describe(sink as Sink) {
  * @param ev {Event} the event
  * @return {bool} true when the event was written somewhere
  */
-export func write(sink as Sink, ev as Event) {
+export func write(sink as Sink, ev as Event) as bool {
     if ($ev.level == "") {
         return false;
     }
@@ -256,17 +257,30 @@ export func write(sink as Sink, ev as Event) {
     return $wrote;
 }
 
-# cleaned returns the event with every control character in its message and
-# field values written out as `\xNN`. Fields carry request input, and a raw ESC
-# or right-to-left override would reach a terminal (`docker logs`, `tail -f`)
-# as a command or make one line read as another.
+# cleaned returns the event with its message and every field value cut to
+# `MAX_FIELD_TEXT` characters, then every control character written out as
+# `\xNN`. Fields carry request input: an unbounded one would let a refused
+# request grow the log by its size (H4), and a raw ESC or right-to-left override
+# would reach a terminal (`docker logs`, `tail -f`) as a command or make one
+# line read as another.
 func cleaned(ev as Event) {
     def out as Event init $ev;
-    $out.message = printable($ev.message);
+    $out.message = printable(clipped($ev.message));
     for (def k in $ev.fields) {
-        $out.fields[$k] = printable($ev.fields[$k]);
+        $out.fields[$k] = printable(clipped($ev.fields[$k]));
     }
     return $out;
+}
+
+/** The longest message or field value an event is written with, in characters. */
+export def const MAX_FIELD_TEXT as int init 300;
+
+# clipped cuts text at `MAX_FIELD_TEXT`, marking the cut with "...".
+func clipped(text as string) {
+    if (len($text) <= MAX_FIELD_TEXT) {
+        return $text;
+    }
+    return $text[..MAX_FIELD_TEXT] + "...";
 }
 
 # The characters `printable` escapes besides C0, C1 and DEL: the bidirectional
@@ -284,7 +298,7 @@ def const UNPRINTABLE as string init '[\x00-\x1f\x7f-\x9f' +
  * @param s {string} the text
  * @return {string} the text, safe to print on a terminal
  */
-export func printable(s as string) {
+export func printable(s as string) as string {
     # Almost every field has nothing to escape: one regex pass (in Go) says
     # so, and the text goes back unchanged without a walk per character.
     if (not regex.matches(UNPRINTABLE, $s)) {
@@ -315,7 +329,7 @@ export func printable(s as string) {
  * The null event: nothing to record. Dropped by `write`.
  * @return {Event} an event with no level
  */
-export func none() {
+export func none() as Event {
     def empty as map of string to string init {};
     return Event{level: "", message: "", fields: $empty};
 }
@@ -327,7 +341,7 @@ export func none() {
  * @param fields {map of string to string} the structured detail
  * @return {Event} the event
  */
-export func event(level as string, message as string, fields as map of string to string) {
+export func event(level as string, message as string, fields as map of string to string) as Event {
     return Event{level: levelOf($level), message: $message, fields: $fields};
 }
 
@@ -346,7 +360,7 @@ export func deckPublished(
     version as string,
     kind as string,
     pin as string,
-    replaced as bool) {
+    replaced as bool) as Event {
     def f as map of string to string init {
         "deck": $name,
         "version": $version,
@@ -367,7 +381,7 @@ export func deckPublished(
  * @param version {string} the version removed, or "" for the whole deck
  * @return {Event} the event
  */
-export func deckRemoved(name as string, version as string) {
+export func deckRemoved(name as string, version as string) as Event {
     def f as map of string to string init {"deck": $name};
     if ($version == "") {
         return Event{level: WARN, message: "deck removed", fields: $f};
@@ -392,7 +406,7 @@ export func scopeRegistered(
     provider as string,
     subject as string,
     login as string,
-    reassigned as bool) {
+    reassigned as bool) as Event {
     def f as map of string to string init {"scope": $scope};
     if ($subject == "") {
         return Event{level: INFO, message: "scope reserved", fields: $f};
@@ -413,7 +427,7 @@ export func scopeRegistered(
  * @param count {int} how many were dropped
  * @return {Event} the event
  */
-export func tokensRevoked(subject as string, count as int) {
+export func tokensRevoked(subject as string, count as int) as Event {
     def f as map of string to string init {"subject": $subject, "tokens": convert.toString($count)};
     return Event{level: WARN, message: "refresh tokens revoked", fields: $f};
 }
@@ -424,7 +438,7 @@ export func tokensRevoked(subject as string, count as int) {
  * @param reason {string} the operator-facing message
  * @return {Event} the event
  */
-export func commandFailed(command as string, reason as string) {
+export func commandFailed(command as string, reason as string) as Event {
     def f as map of string to string init {"command": $command, "reason": $reason};
     return Event{level: WARN, message: "command failed", fields: $f};
 }
@@ -441,7 +455,7 @@ export def const MAX_ERROR_TEXT as int init 300;
  * @param err {Error} the thrown error, as `web.onError` hands it over
  * @return {Event} the event
  */
-export func handlerFailed(err as Error) {
+export func handlerFailed(err as Error) as Event {
     def text as string init $err.message;
     if (len($text) > MAX_ERROR_TEXT) {
         $text = $text[..MAX_ERROR_TEXT] + "...";
@@ -463,7 +477,7 @@ export func handlerFailed(err as Error) {
  * @param command {string} the command name
  * @return {Event} the event, with `command` filled in when it was blank
  */
-export func attribute(ev as Event, command as string) {
+export func attribute(ev as Event, command as string) as Event {
     if ($ev.level == "" or not maps.has($ev.fields, "command")) {
         return $ev;
     }
@@ -492,7 +506,7 @@ export func attribute(ev as Event, command as string) {
  * @param peer {string} the address of the connection itself
  * @return {string} the address to record
  */
-export func clientOf(headerValue as string, peer as string) {
+export func clientOf(headerValue as string, peer as string) as string {
     def raw as string init strings.trim($headerValue);
     if ($raw == "") {
         return $peer;
@@ -515,7 +529,7 @@ export func clientOf(headerValue as string, peer as string) {
  * @param client {string} the remote address
  * @return {Event} the event
  */
-export func requestSeen(method as string, path as string, client as string) {
+export func requestSeen(method as string, path as string, client as string) as Event {
     def f as map of string to string init {"method": $method, "path": $path, "client": $client};
     return Event{level: DEBUG, message: "request", fields: $f};
 }
@@ -528,7 +542,11 @@ export func requestSeen(method as string, path as string, client as string) {
  * @param authOn {bool} whether the token exchange is served
  * @return {Event} the event
  */
-export func serverStarted(addr as string, dbPath as string, identity as string, authOn as bool) {
+export func serverStarted(
+    addr as string,
+    dbPath as string,
+    identity as string,
+    authOn as bool) as Event {
     def f as map of string to string init {"addr": $addr, "db": $dbPath, "auth": "off"};
     if ($authOn) {
         $f["auth"] = "on";
@@ -543,7 +561,7 @@ export func serverStarted(addr as string, dbPath as string, identity as string, 
  * @param provider {string} the identity provider
  * @return {Event} the event
  */
-export func loginStarted(provider as string) {
+export func loginStarted(provider as string) as Event {
     def f as map of string to string init {"identity": $provider};
     return Event{level: INFO, message: "login started", fields: $f};
 }
@@ -561,7 +579,11 @@ export func loginStarted(provider as string) {
  * @param orgs {string} the organisation logins, comma-separated; "" for none
  * @return {Event} the event
  */
-export func tokenIssued(kind as string, subject as string, login as string, orgs as string) {
+export func tokenIssued(
+    kind as string,
+    subject as string,
+    login as string,
+    orgs as string) as Event {
     def f as map of string to string init {"subject": $subject, "login": $login, "orgs": $orgs};
     return Event{level: INFO, message: "token " + $kind, fields: $f};
 }
@@ -574,7 +596,7 @@ export func tokenIssued(kind as string, subject as string, login as string, orgs
  * @param reason {string} the error the client was given
  * @return {Event} the event
  */
-export func loginRefused(stage as string, status as int, reason as string) {
+export func loginRefused(stage as string, status as int, reason as string) as Event {
     def f as map of string to string init {
         "stage": $stage,
         "status": convert.toString($status),
@@ -595,6 +617,8 @@ export func loginRefused(stage as string, status as int, reason as string) {
  * @param repositoryId {string} the repository id bound
  * @param repository {string} the repository path, a display label
  * @param pending {bool} whether the deck has no versions yet
+ * @param by {string} the login that registered it ("" for an operator)
+ * @param role {string} what it registered it as (`trustpub.ROLE_*`)
  * @return {Event} the event
  */
 export func publisherTrusted(
@@ -602,12 +626,16 @@ export func publisherTrusted(
     provider as string,
     repositoryId as string,
     repository as string,
-    pending as bool) {
+    pending as bool,
+    by as string,
+    role as string) as Event {
     def f as map of string to string init {
         "deck": $deck,
         "provider": $provider,
         "repositoryId": $repositoryId,
-        "repository": $repository
+        "repository": $repository,
+        "by": $by,
+        "role": $role
     };
     if ($pending) {
         $f["pending"] = "true";
@@ -619,10 +647,11 @@ export func publisherTrusted(
  * A deck's trusted publisher was removed.
  * @param deck {string} the deck cut off
  * @param repositoryId {string} the repository that lost the grant
+ * @param by {string} the login that removed it ("" for an operator)
  * @return {Event} the event
  */
-export func publisherUntrusted(deck as string, repositoryId as string) {
-    def f as map of string to string init {"deck": $deck, "repositoryId": $repositoryId};
+export func publisherUntrusted(deck as string, repositoryId as string, by as string) as Event {
+    def f as map of string to string init {"deck": $deck, "repositoryId": $repositoryId, "by": $by};
     return Event{level: WARN, message: "publisher untrusted", fields: $f};
 }
 
@@ -634,7 +663,7 @@ export func publisherUntrusted(deck as string, repositoryId as string) {
  * @param yanked {bool} true when withdrawn, false when restored
  * @return {Event} the event
  */
-export func versionYanked(deck as string, version as string, yanked as bool) {
+export func versionYanked(deck as string, version as string, yanked as bool) as Event {
     def f as map of string to string init {"deck": $deck, "version": $version};
     if ($yanked) {
         return Event{level: WARN, message: "version yanked", fields: $f};
@@ -651,7 +680,11 @@ export func versionYanked(deck as string, version as string, yanked as bool) {
  * @param moved {bool} true when recorded, false when cleared
  * @return {Event} the event
  */
-export func deckMoved(deck as string, target as string, previous as string, moved as bool) {
+export func deckMoved(
+    deck as string,
+    target as string,
+    previous as string,
+    moved as bool) as Event {
     def f as map of string to string init {"deck": $deck, "movedTo": $target};
     if (not ($previous == "")) {
         $f["previous"] = $previous;
@@ -677,7 +710,7 @@ export func deckPublishedFrom(
     version as string,
     commit as string,
     repository as string,
-    how as string) {
+    how as string) as Event {
     def f as map of string to string init {
         "deck": $deck,
         "version": $version,
@@ -694,7 +727,7 @@ export func deckPublishedFrom(
  * @param status {int} the HTTP status returned
  * @return {Event} the event
  */
-export func publishRefused(reason as string, status as int) {
+export func publishRefused(reason as string, status as int) as Event {
     def f as map of string to string init {"status": convert.toString($status), "reason": $reason};
     return Event{level: WARN, message: "publish refused", fields: $f};
 }
@@ -710,7 +743,11 @@ export func publishRefused(reason as string, status as int) {
  * @param what {string} the read that was refused
  * @return {Event} the event
  */
-export func forgeCredentialRefused(forge as string, status as int, said as string, what as string) {
+export func forgeCredentialRefused(
+    forge as string,
+    status as int,
+    said as string,
+    what as string) as Event {
     def f as map of string to string init {
         "forge": $forge,
         "status": convert.toString($status),
@@ -727,7 +764,7 @@ export func forgeCredentialRefused(forge as string, status as int, said as strin
  * @param retryAfter {int} seconds until the forge answers again
  * @return {Event} the event, at warn
  */
-export func publishRateLimited(reason as string, retryAfter as int) {
+export func publishRateLimited(reason as string, retryAfter as int) as Event {
     def ev as Event init publishRefused($reason, 503);
     $ev.fields["retryAfter"] = convert.toString($retryAfter);
     return $ev;
@@ -754,7 +791,7 @@ export func publishAttempt(
     outcome as string,
     status as int,
     ms as int,
-    calls as int) {
+    calls as int) as Event {
     def f as map of string to string init {
         "deck": $deck,
         "tag": $tag,
@@ -784,7 +821,7 @@ export func ciTokenMinted(
     fingerprint as string,
     name as string,
     covers as string,
-    expiresAt as string) {
+    expiresAt as string) as Event {
     def f as map of string to string init {
         "fingerprint": $fingerprint,
         "name": $name,
@@ -803,7 +840,7 @@ export func ciTokenMinted(
  * @param name {string} the operator's label for it
  * @return {Event} the event
  */
-export func ciTokenRevoked(fingerprint as string, name as string) {
+export func ciTokenRevoked(fingerprint as string, name as string) as Event {
     def f as map of string to string init {"fingerprint": $fingerprint, "name": $name};
     return Event{level: WARN, message: "ci token revoked", fields: $f};
 }
@@ -816,7 +853,7 @@ export func ciTokenRevoked(fingerprint as string, name as string) {
  * @param deck {string} what it wrote
  * @return {Event} the event
  */
-export func ciTokenUsed(fingerprint as string, name as string, deck as string) {
+export func ciTokenUsed(fingerprint as string, name as string, deck as string) as Event {
     def f as map of string to string init {
         "fingerprint": $fingerprint,
         "name": $name,
@@ -833,7 +870,7 @@ export func ciTokenUsed(fingerprint as string, name as string, deck as string) {
  * @param conflicts {int} how many were left alone because somebody owns them
  * @return {Event} the event
  */
-export func scopesReserved(reservedCount as int, conflicts as int) {
+export func scopesReserved(reservedCount as int, conflicts as int) as Event {
     def f as map of string to string init {
         "reserved": convert.toString($reservedCount),
         "conflicts": convert.toString($conflicts)
@@ -848,7 +885,7 @@ export func scopesReserved(reservedCount as int, conflicts as int) {
  * @param subject {string} the principal added
  * @return {Event} the event
  */
-export func coOwnerAdded(scope as string, provider as string, subject as string) {
+export func coOwnerAdded(scope as string, provider as string, subject as string) as Event {
     def f as map of string to string init {
         "scope": $scope,
         "provider": $provider,
@@ -864,7 +901,7 @@ export func coOwnerAdded(scope as string, provider as string, subject as string)
  * @param subject {string} the principal removed
  * @return {Event} the event
  */
-export func coOwnerRemoved(scope as string, provider as string, subject as string) {
+export func coOwnerRemoved(scope as string, provider as string, subject as string) as Event {
     def f as map of string to string init {
         "scope": $scope,
         "provider": $provider,
@@ -881,7 +918,7 @@ export func coOwnerRemoved(scope as string, provider as string, subject as strin
  * @param subject {string} the owner it was bound to ("" when reserved)
  * @return {Event} the event
  */
-export func scopeRemoved(scope as string, provider as string, subject as string) {
+export func scopeRemoved(scope as string, provider as string, subject as string) as Event {
     def f as map of string to string init {"scope": $scope};
     if (not ($subject == "")) {
         $f["provider"] = $provider;
@@ -896,7 +933,7 @@ export func scopeRemoved(scope as string, provider as string, subject as string)
  * @param issuedAt {int} when it was obtained (Unix seconds)
  * @return {Event} the event
  */
-export func certificateReady(domains as string, issuedAt as int) {
+export func certificateReady(domains as string, issuedAt as int) as Event {
     def f as map of string to string init {
         "domains": $domains,
         "issuedAt": convert.toString($issuedAt)
@@ -911,7 +948,7 @@ export func certificateReady(domains as string, issuedAt as int) {
  * @param reason {string} what went wrong
  * @return {Event} the event
  */
-export func certificateFailed(domains as string, reason as string) {
+export func certificateFailed(domains as string, reason as string) as Event {
     def f as map of string to string init {"domains": $domains, "reason": $reason};
     return Event{level: ERROR, message: "certificate unavailable", fields: $f};
 }

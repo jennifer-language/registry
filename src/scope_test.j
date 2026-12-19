@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for scope.j. Run with:
 #
@@ -32,7 +32,8 @@ func alice() {
         id: "1234567",
         login: "alice",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -43,7 +44,8 @@ func mallory() {
         id: "9999999",
         login: "alice",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -106,7 +108,8 @@ func testAnUnauthenticatedCallerClaimsNothing() {
         id: "",
         login: "",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def out as ClaimResult init claim(
         emptyDb(),
@@ -179,7 +182,8 @@ func testARenameDoesNotMoveTheScope() {
         id: "1234567",
         login: "alicia",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertTrue(authorise(claimed(), $renamed, "alice").allowed);
 }
@@ -190,7 +194,8 @@ func testSheMayAlsoClaimTheNewName() {
         id: "1234567",
         login: "alicia",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     def out as ClaimResult init claim(
         claimed(),
@@ -262,7 +267,8 @@ func testAuthorisationIgnoresTheProviderWhenItDiffers() {
         id: "1234567",
         login: "alice",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     testing.assertFalse(authorise(claimed(), $elsewhere, "alice").allowed);
 }
@@ -292,7 +298,8 @@ func memberOf(orgs as map of string to string) {
         id: "1234567",
         login: "alice",
         orgs: $orgs,
-        orgsCheckedAt: NOW
+        orgsCheckedAt: NOW,
+        orgAdmins: []
     };
 }
 
@@ -317,7 +324,8 @@ func testWhoeverGrantedItGetsNothingPersonally() {
         id: ORG_ID,
         login: "impostor",
         orgs: {},
-        orgsCheckedAt: NOW
+        orgsCheckedAt: NOW,
+        orgAdmins: []
     };
     testing.assertFalse(authorise(orgScope(), $who, "acme").allowed);
 }
@@ -337,7 +345,8 @@ func testAnOrgScopeIgnoresTheOwnerComparison() {
         id: ORG_ID,
         login: "x",
         orgs: {},
-        orgsCheckedAt: NOW
+        orgsCheckedAt: NOW,
+        orgAdmins: []
     };
     testing.assertTrue(authorise($userScope, $who, "acme").allowed);
     testing.assertFalse(authorise(orgScope(), $who, "acme").allowed);
@@ -349,7 +358,8 @@ func testAnOrgOnAnotherProviderIsRefused() {
         id: "1",
         login: "alice",
         orgs: {"acme": ORG_ID},
-        orgsCheckedAt: NOW
+        orgsCheckedAt: NOW,
+        orgAdmins: []
     };
     def out as policy.Decision init authorise(orgScope(), $who, "acme");
     testing.assertFalse($out.allowed);

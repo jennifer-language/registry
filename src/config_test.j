@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for config.j. Run with:
 #
@@ -94,7 +94,7 @@ func testAKeyTheFileOmitsKeepsItsDefault() {
 
 func testAMalformedFileThrows() {
     # refuse to start rather than run on a configuration that failed to load;
-    # kind "toml" from Jennifer 0.28.0 on, "runtime" before
+    # kind "toml"
     def kind as string init "";
     try {
         parsesBrokenToml();
@@ -213,9 +213,40 @@ func testTwoServicesDefaultToTheServiceAccount() {
 
 func testAServiceAccountNeedsAToken() {
     testing.assertContains(problem(loginsOn("oidc", "gitea")), "forge.token");
-    def withToken as Config init loginsOn("oidc", "gitea");
+    def withToken as Config init trustingUsernames(loginsOn("oidc", "gitea"));
     $withToken.forgeToken = "svc";
     testing.assertEqual(problem($withToken), "");
+}
+
+# trustingUsernames sets the opt-in the way an operator does, by environment.
+func trustingUsernames(c as Config) {
+    def env as map of string to string init {"REGISTRY_IDENTITY_TRUST_USERNAMES": "1"};
+    return applyEnv($c, $env);
+}
+
+func testOidcUsernamesAreTrustedOnlyWhenTheOperatorSaysSo() {
+    # a user who may edit `preferred_username` could claim another's scope
+    # (derived) or be linked to another's forge account (service)
+    def c as Config init loginsOn("oidc", "gitea");
+    $c.forgeToken = "svc";
+    testing.assertContains(problem($c), "the `derived` policy");
+    testing.assertContains(problem($c), "identity.trustUsernames");
+    $c.policy = "operator";
+    testing.assertContains(problem($c), "forge.sourceAuthority `service`");
+    testing.assertEqual(problem(trustingUsernames($c)), "");
+    $c.policy = "derived";
+    testing.assertEqual(problem(trustingUsernames($c)), "");
+    def file as Config init applyToml($c, '[identity]
+trustUsernames = true
+');
+    testing.assertEqual(problem($file), "");
+    # a provider whose usernames are account names needs no opt-in
+    def gh as Config init loginsOn("github", "github");
+    testing.assertEqual(problem($gh), "");
+    # nor does a registry that accepts no logins
+    def off as Config init defaults();
+    $off.identity = "oidc";
+    testing.assertEqual(problem($off), "");
 }
 
 func testALoginTokenCannotBeAskedOfAnotherForge() {
@@ -259,6 +290,20 @@ readRateLimit = 0
     $c.writeRateLimit = 0;
     $c.readRateLimit = -3;
     testing.assertContains(problem($c), "readRateLimit");
+}
+
+func testThePublishRateLimitIsItsOwnBudget() {
+    # H3: a publish costs about a dozen forge calls, so it has a budget of its own
+    testing.assertEqual(defaults().publishRateLimit, 6);
+    def file as Config init applyToml(defaults(), 'publishRateLimit = 2
+');
+    testing.assertEqual($file.publishRateLimit, 2);
+    testing.assertEqual($file.writeRateLimit, 60);
+    def env as map of string to string init {"REGISTRY_PUBLISH_RATE_LIMIT": "0"};
+    testing.assertEqual(applyEnv($file, $env).publishRateLimit, 0);
+    def c as Config init defaults();
+    $c.publishRateLimit = -1;
+    testing.assertContains(problem($c), "publishRateLimit");
 }
 
 func testTheAuthRateLimitReadsFileAndEnvironment() {
@@ -391,8 +436,6 @@ func testTheInFlightLimitIsASetting() {
     testing.assertEqual($file.maxInFlight, 4);
     def env as map of string to string init {"REGISTRY_MAX_IN_FLIGHT": "2"};
     testing.assertEqual(applyEnv($file, $env).maxInFlight, 2);
-    def junk as map of string to string init {"REGISTRY_MAX_IN_FLIGHT": "lots"};
-    testing.assertEqual(applyEnv($file, $junk).maxInFlight, 4);
 }
 
 func testTheRespondTimeoutIsASetting() {
@@ -414,6 +457,22 @@ func testAnInFlightLimitBelowOneIsRefused() {
     testing.assertContains(problem($c), "maxInFlight");
 }
 
+func testTheInFlightLimitAndRespondTimeoutHaveCeilings() {
+    # the engine refuses a huge in-flight limit at listen; a huge timeout
+    # overflows when turned into milliseconds
+    def c as Config init defaults();
+    $c.maxInFlight = 4096;
+    $c.respondTimeoutSeconds = 3600;
+    testing.assertEqual(problem($c), "");
+    $c.maxInFlight = 4097;
+    testing.assertContains(problem($c), "maxInFlight must be between 1 and 4096");
+    $c.maxInFlight = 32;
+    $c.respondTimeoutSeconds = 3601;
+    testing.assertContains(problem($c), "respondTimeout must be between 1 and 3600");
+    $c.respondTimeoutSeconds = 9223372036854775807;
+    testing.assertContains(problem($c), "respondTimeout");
+}
+
 func testAShortTokenKeyIsRefusedAtBoot() {
     def c as Config init loginsOn("github", "github");
     $c.tokenKey = "secret";
@@ -432,6 +491,19 @@ func testAPlainHttpBaseUrlIsRefusedUnlessLoopback() {
     testing.assertContains(problem($c), "forge.baseUrl");
     for (def ok in ["http://localhost:8080", "http://127.0.0.1/", "http://[::1]:9000/x", ""]) {
         $c.forgeBaseUrl = $ok;
+        testing.assertEqual(problem($c), "");
+    }
+}
+
+func testTheTrustedPublishingIssuerMustBeHttpsUnlessLoopback() {
+    # its discovery document names the keys every CI token is checked with
+    def c as Config init defaults();
+    for (def bad in ["http://git.corp.test", "ftp://git.corp.test", "git.corp.test"]) {
+        $c.trustpubIssuer = $bad;
+        testing.assertContains(problem($c), "trustedPublishing.issuer must be an https URL");
+    }
+    for (def ok in ["https://git.corp.test", "http://127.0.0.1:3000", ""]) {
+        $c.trustpubIssuer = $ok;
         testing.assertEqual(problem($c), "");
     }
 }
@@ -478,4 +550,115 @@ func testTheRenewalWindowIsBounded() {
     $c.tls.renewBeforeDays = -1;
     $c.tls.enabled = false;
     testing.assertEqual(problem($c), "");
+}
+
+func envWithBadNumber() {
+    def env as map of string to string init {"REGISTRY_MAX_IN_FLIGHT": "lots"};
+    return applyEnv(defaults(), $env);
+}
+
+func testANumberVariableThatIsNotANumberStopsTheBoot() {
+    # M9: a typo used to keep the configured value silently
+    testing.assertThrows("envWithBadNumber", "config");
+    def env as map of string to string init {"REGISTRY_READ_RATE_LIMIT": "5x"};
+    def said as string init "accepted";
+    try {
+        applyEnv(defaults(), $env);
+    } catch (err) {
+        $said = $err.message;
+    }
+    testing.assertContains($said, "REGISTRY_READ_RATE_LIMIT");
+    def ok as map of string to string init {"REGISTRY_MAX_IN_FLIGHT": " 12 "};
+    testing.assertEqual(applyEnv(defaults(), $ok).maxInFlight, 12);
+}
+
+func testTrustedProxiesAreCidrRangesFromFileOrEnvironment() {
+    # M1: the client-address header is believed only from these; none by default
+    testing.assertEqual(len(defaults().trustedProxies), 0);
+    def file as Config init applyToml(
+        defaults(),
+        'trustedProxies = ["10.0.0.0/8", "2001:db8::/32"]
+');
+    testing.assertEqual($file.trustedProxies, ["10.0.0.0/8", "2001:db8::/32"]);
+    testing.assertEqual(problem($file), "");
+    def env as map of string to string init {
+        "REGISTRY_TRUSTED_PROXIES": "173.245.48.0/20, 103.21.244.0/22"
+    };
+    testing.assertEqual(
+        applyEnv($file, $env).trustedProxies,
+        ["173.245.48.0/20", "103.21.244.0/22"]);
+    for (def bad in ["10.0.0.1", "10.0.0.0/33", "proxy", "10.0.0/8"]) {
+        def c as Config init defaults();
+        $c.trustedProxies = [$bad];
+        testing.assertContains(problem($c), "trustedProxies");
+    }
+}
+
+func testTheTrustedPublishingAudienceIsTheOriginOfTheUrl() {
+    # 8.9: a client mints its token for the origin of the registry URL it was
+    # given, so the registry advertises and verifies exactly that origin
+    def c as Config init defaults();
+    $c.canonicalUrl = "HTTPS://Registry.Example:443/jvc";
+    testing.assertEqual(trustpubAudienceOf($c), "https://registry.example");
+    $c.canonicalUrl = "http://127.0.0.1:80";
+    testing.assertEqual(trustpubAudienceOf($c), "http://127.0.0.1");
+    $c.canonicalUrl = "https://registry.example:8443/";
+    testing.assertEqual(trustpubAudienceOf($c), "https://registry.example:8443");
+    $c.canonicalUrl = "https://[2001:DB8::1]:443";
+    testing.assertEqual(trustpubAudienceOf($c), "https://[2001:db8::1]");
+    $c.canonicalUrl = "";
+    testing.assertEqual(trustpubAudienceOf($c), "");
+}
+
+func testAUrlWithoutAnOriginGivesNoAudience() {
+    for (def bad in [
+        "registry.example",
+        "ftp://registry.example",
+        "https://",
+        "https://user@registry.example",
+        "https://registry.example?x=1",
+        "https://registry.example#top",
+        "https://registry.example:0",
+        "https://registry.example:65536",
+        "https://registry.example:44a",
+        "https://registry.example:",
+        "https://reg istry.example",
+        "https://[2001:db8::1",
+        "https://[]"
+    ]) {
+        testing.assertEqual(originOf($bad), "");
+    }
+}
+
+func testAConfiguredAudienceOtherThanTheOriginStopsTheBoot() {
+    def c as Config init defaults();
+    $c.canonicalUrl = "https://registry.example";
+    $c.trustpubAudience = "registry.example";
+    def why as string init problem($c);
+    testing.assertContains($why, "\"registry.example\"");
+    testing.assertContains($why, "\"https://registry.example\"");
+    $c.trustpubAudience = "https://registry.example";
+    testing.assertEqual(problem($c), "");
+    # an audience with no url to derive it from, or a url with no origin
+    $c.canonicalUrl = "";
+    testing.assertContains(problem($c), "url (REGISTRY_URL) is unset");
+    $c.canonicalUrl = "registry.example";
+    testing.assertContains(problem($c), "has no origin");
+    # without trustedPublishing.audience, trusted publishing is off: no check
+    $c.trustpubAudience = "";
+    testing.assertEqual(problem($c), "");
+}
+
+func testTheAudienceSettingReadsFileAndEnvironment() {
+    def text as string init 'url = "https://registry.example"
+
+[trustedPublishing]
+audience = "registry.example"
+';
+    def c as Config init applyToml(defaults(), $text);
+    testing.assertContains(problem($c), "the origin of url is \"https://registry.example\"");
+    def env as map of string to string init {
+        "REGISTRY_TRUSTPUB_AUDIENCE": "https://registry.example"
+    };
+    testing.assertEqual(problem(applyEnv($c, $env)), "");
 }

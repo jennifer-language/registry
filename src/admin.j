@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The operator verbs behind `bin/deckadmin`, which only binds them to
@@ -168,7 +168,7 @@ export func logOptions(
     r as args.Result,
     envPath as string,
     envLevel as string,
-    envFormat as string) {
+    envFormat as string) as LogOptions {
     def path as string init args.asString($r, "log");
     if ($path == "") {
         $path = $envPath;
@@ -275,7 +275,7 @@ func publishParser(name as string, help as string) {
  * the source of the `--help` text.
  * @return {args.Parser} the parser for the whole CLI
  */
-export func parser() {
+export func parser() as args.Parser {
     def p as args.Parser init args.parser(
         "deckadmin",
         "maintain the jvc deck repository. A deck name is scoped (@scope/deck) " +
@@ -467,7 +467,7 @@ func engineRangeProblem(engine as string, range as string) {
  * @param now {string} the publish timestamp (Unix seconds as text)
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdAdd(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdAdd(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def requires as map of string to string init parseRequires(args.asString($r, "requires"));
     def engines as map of string to string init parseRequires(args.asString($r, "engines"));
     def capabilities as list of string init parseList(args.asString($r, "capabilities"));
@@ -575,6 +575,14 @@ export func cmdAdd(db as flatdb.DB, r as args.Result, now as string) {
     }
     # Asked before the edit: a replacement logs at a higher level.
     def replaced as bool init store.hasVersion($db, $name, $version);
+    # A replacement adds no version; a new one must fit under the caps a
+    # publish meets (a client refuses a longer record).
+    if (not $replaced) {
+        def capped as string init publishview.capProblem($db, $name);
+        if (not ($capped == "")) {
+            return failResult($db, $capped);
+        }
+    }
     def pin as string init $commit;
     if ($kind == store.KIND_TARGZ) {
         $pin = $checksum;
@@ -593,7 +601,7 @@ export func cmdAdd(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRemove(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRemove(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def name as string init deckname.fold(args.asString($r, "deck"));
     def version as string init args.asString($r, "version");
     if ($version == "") {
@@ -652,7 +660,7 @@ func scopeHint(db as flatdb.DB, name as string) {
  * @param now {string} the registration timestamp (Unix seconds as text)
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRegisterNamespace(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRegisterNamespace(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scope as string init deckname.fold(args.asString($r, "scope"));
     # accept either "@jennifer" or "jennifer"
     if (strings.startsWith($scope, "@")) {
@@ -738,7 +746,7 @@ export func cmdRegisterNamespace(db as flatdb.DB, r as args.Result, now as strin
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRevoke(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRevoke(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def raw as string init strings.trim(args.asString($r, "subject"));
     if (not identity.isSubject($raw)) {
         return failResult($db, "not a subject id: " + $raw);
@@ -763,7 +771,7 @@ export func cmdRevoke(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} the registration timestamp (Unix seconds as text)
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdReserveDefaults(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdReserveDefaults(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def names as list of string init reserved.defaults();
     def malformed as list of string init reserved.invalidAmong($names);
     if (len($malformed) > 0) {
@@ -831,7 +839,7 @@ export func cmdReserveDefaults(db as flatdb.DB, r as args.Result, now as string)
  * @param now {string} the minting timestamp (Unix seconds as text)
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdMintToken(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdMintToken(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scopeName as string init deckname.fold(args.asString($r, "scope"));
     if (strings.startsWith($scopeName, "@")) {
         $scopeName = $scopeName[1..len($scopeName)];
@@ -912,7 +920,7 @@ export func cmdMintToken(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} a read-only result carrying the listing
  */
-export func cmdTokens(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdTokens(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def prints as list of string init store.listCiTokens($db);
     if (len($prints) == 0) {
         return readResult($db, "no CI tokens");
@@ -946,7 +954,7 @@ export func cmdTokens(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRevokeToken(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRevokeToken(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def fp as string init strings.trim(args.asString($r, "fingerprint"));
     def t as citoken.Token init store.getCiToken($db, $fp);
     if ($t.fingerprint == "") {
@@ -969,7 +977,11 @@ export func cmdRevokeToken(db as flatdb.DB, r as args.Result, now as string) {
  * @param yanked {bool} true to withdraw, false to restore
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdSetYanked(db as flatdb.DB, r as args.Result, now as string, yanked as bool) {
+export func cmdSetYanked(
+    db as flatdb.DB,
+    r as args.Result,
+    now as string,
+    yanked as bool) as AdminResult {
     def name as string init deckname.fold(args.asString($r, "deck"));
     def version as string init args.asString($r, "version");
     if (not store.hasVersion($db, $name, $version)) {
@@ -1006,7 +1018,7 @@ export func cmdSetYanked(db as flatdb.DB, r as args.Result, now as string, yanke
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdMove(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdMove(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def name as string init deckname.fold(args.asString($r, "deck"));
     def target as string init deckname.fold(args.asString($r, "target"));
     if (not store.hasDeck($db, $name)) {
@@ -1071,7 +1083,7 @@ export func cmdMove(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdUnmove(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdUnmove(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def name as string init deckname.fold(args.asString($r, "deck"));
     if (not store.hasDeck($db, $name)) {
         return failResult($db, "no such deck: " + $name + scopeHint($db, $name));
@@ -1103,9 +1115,11 @@ export func cmdUnmove(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} the registration timestamp (Unix seconds as text)
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdTrust(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdTrust(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
+    # Expired pending bindings go before the cap is counted (`store.MAX_BINDINGS`).
+    def purged as flatdb.DB init store.purgeExpiredPending($db, convert.toInt($now));
     def nb as publishview.NewBinding init publishview.newBinding(
-        $db,
+        $purged,
         args.asString($r, "deck"),
         args.asString($r, "provider"),
         args.asString($r, "repositoryId"),
@@ -1117,6 +1131,8 @@ export func cmdTrust(db as flatdb.DB, r as args.Result, now as string) {
         return failResult($db, $nb.error);
     }
     def b as trustpub.Binding init $nb.binding;
+    # Recorded as the operator's: it stands under an organisation scope too (8.9).
+    $b.creatorRole = trustpub.ROLE_OPERATOR;
     def what as string init "trusted " + $b.repositoryId + " to publish " + $b.deck;
     if (store.isScopeKey($b.deck)) {
         $what = $what + " (every deck in the scope)";
@@ -1124,9 +1140,16 @@ export func cmdTrust(db as flatdb.DB, r as args.Result, now as string) {
         $what = $what + " (pending: the deck has no versions yet)";
     }
     return editResult(
-        store.putBinding($db, $b),
+        store.putBinding($purged, $b),
         $what,
-        audit.publisherTrusted($b.deck, $b.provider, $b.repositoryId, $b.repository, $b.pending));
+        audit.publisherTrusted(
+            $b.deck,
+            $b.provider,
+            $b.repositoryId,
+            $b.repository,
+            $b.pending,
+            "",
+            $b.creatorRole));
 }
 
 /**
@@ -1136,7 +1159,7 @@ export func cmdTrust(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdUntrust(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdUntrust(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def deck as string init deckname.fold(args.asString($r, "deck"));
     if (not store.hasBinding($db, $deck)) {
         return failResult($db, "no trusted publisher for " + $deck);
@@ -1145,7 +1168,7 @@ export func cmdUntrust(db as flatdb.DB, r as args.Result, now as string) {
     return editResult(
         store.removeBinding($db, $deck),
         "removed the trusted publisher for " + $deck,
-        audit.publisherUntrusted($deck, $b.repositoryId));
+        audit.publisherUntrusted($deck, $b.repositoryId, ""));
 }
 
 /**
@@ -1155,7 +1178,7 @@ export func cmdUntrust(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} a read-only result carrying the listing
  */
-export func cmdPublishers(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdPublishers(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def decks as list of string init store.listBindings($db);
     if (len($decks) == 0) {
         return readResult($db, "no trusted publishers registered");
@@ -1168,7 +1191,11 @@ export func cmdPublishers(db as flatdb.DB, r as args.Result, now as string) {
             $label = "repository " + $b.repositoryId;
         }
         def line as string init "  " + $b.deck + " <- " + $label +
-            " (" + $b.provider + ", id " + $b.repositoryId + ", " + $b.refPattern + ")";
+            " (" + $b.provider + ", id " + $b.repositoryId + ", " + $b.refPattern + ")" +
+            creatorNote($b);
+        if (not trustpub.hasStanding($b, store.isOrgBinding($db, $b.deck))) {
+            $line = $line + " [no standing: an organisation admin or operator must register it]";
+        }
         if (trustpub.pendingExpired($b, convert.toInt($now))) {
             $line = $line + " [pending, expired]";
         } elseif ($b.pending) {
@@ -1177,6 +1204,21 @@ export func cmdPublishers(db as flatdb.DB, r as args.Result, now as string) {
         $lines[] = $line;
     }
     return readResult($db, strings.join($lines, "\n"));
+}
+
+# creatorNote says who registered a binding, for the `publishers` listing.
+func creatorNote(b as trustpub.Binding) {
+    if ($b.creatorRole == trustpub.ROLE_OPERATOR) {
+        return " by an operator";
+    }
+    if ($b.creatorRole == "") {
+        return " by an unrecorded account";
+    }
+    def who as string init $b.creatorLogin;
+    if ($who == "") {
+        $who = $b.creatorSubject;
+    }
+    return " by " + $who + " (" + $b.creatorRole + ")";
 }
 
 /**
@@ -1192,7 +1234,7 @@ export func cmdPublishers(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdAddOwner(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdAddOwner(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scopeName as string init deckname.fold(args.asString($r, "scope"));
     if (strings.startsWith($scopeName, "@")) {
         $scopeName = $scopeName[1..len($scopeName)];
@@ -1219,11 +1261,16 @@ export func cmdAddOwner(db as flatdb.DB, r as args.Result, now as string) {
     if ($ns.subject == $subject) {
         return readResult($db, $subject + " already owns @" + $scopeName);
     }
-    def before as int init len(store.ownersOf($db, $scopeName));
-    def out as flatdb.DB init store.addCoOwner($db, $scopeName, $subject);
-    if (len(store.ownersOf($out, $scopeName)) == $before) {
+    if (lists.contains($ns.coOwners, $subject)) {
         return readResult($db, $subject + " is already a co-owner of @" + $scopeName);
     }
+    if (len($ns.coOwners) >= store.MAX_CO_OWNERS) {
+        return failResult(
+            $db,
+            "@" + $scopeName + " has " + convert.toString(store.MAX_CO_OWNERS) +
+                " co-owners, the most a scope may; remove one first");
+    }
+    def out as flatdb.DB init store.addCoOwner($db, $scopeName, $subject);
     return editResult(
         $out,
         "added " + $subject + " as a co-owner of @" + $scopeName,
@@ -1238,7 +1285,7 @@ export func cmdAddOwner(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRemoveOwner(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRemoveOwner(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scopeName as string init deckname.fold(args.asString($r, "scope"));
     if (strings.startsWith($scopeName, "@")) {
         $scopeName = $scopeName[1..len($scopeName)];
@@ -1281,7 +1328,7 @@ export func cmdRemoveOwner(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} the result: the (edited) store, flags, and a message
  */
-export func cmdRemoveNamespace(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdRemoveNamespace(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scopeName as string init deckname.fold(strings.trim(args.asString($r, "scope")));
     if (strings.startsWith($scopeName, "@")) {
         $scopeName = $scopeName[1..len($scopeName)];
@@ -1329,7 +1376,7 @@ export func cmdRemoveNamespace(db as flatdb.DB, r as args.Result, now as string)
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} a read-only result carrying the listing
  */
-export func cmdNamespaces(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdNamespaces(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def scopes as list of string init store.listNamespaces($db);
     if (len($scopes) == 0) {
         return readResult($db, "(no namespaces registered)");
@@ -1389,7 +1436,7 @@ export func cmdNamespaces(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so every command shares one handler shape
  * @return {AdminResult} a read-only result carrying the listing
  */
-export func cmdList(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdList(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def name as string init deckname.fold(args.asString($r, "deck"));
     if ($name == "") {
         def decks as list of string init store.listDecks($db);
@@ -1441,7 +1488,7 @@ export func cmdList(db as flatdb.DB, r as args.Result, now as string) {
  * @param now {string} unused; kept so the shape matches its siblings
  * @return {AdminResult} the listing or the encoded terms
  */
-export func cmdKeywords(db as flatdb.DB, r as args.Result, now as string) {
+export func cmdKeywords(db as flatdb.DB, r as args.Result, now as string) as AdminResult {
     def words as list of string init args.asList($r, "words");
     if (len($words) == 0) {
         return readResult($db, keywordListing());
@@ -1500,6 +1547,6 @@ func keywordGroup(which as string) {
  * @throws {Error} kind "args" on an unknown flag, a missing required argument,
  *     or a bad-type value
  */
-export func parse(argv as list of string) {
+export func parse(argv as list of string) as args.Result {
     return args.parse(parser(), $argv);
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The website's HTML responses as pure data. Each function maps a registry plus
@@ -27,9 +27,11 @@ use lists;
 use maps;
 use hash;
 use encoding;
+use task;
 import "flatdb.j" as flatdb;
 import "html.j" as html;
 import "markdown.j" as markdown;
+import "doctree.j" as doctree;
 import "./store.j" as store;
 import "./search.j" as search;
 import "./deckname.j" as deckname;
@@ -51,23 +53,24 @@ export def struct Page {
 /**
  * The Content-Security-Policy for every page this module renders. Only the theme
  * switch runs, admitted by its hash, so an escaping slip has no script to run;
- * only images load from elsewhere (a README may show them from https); no other
+ * nothing loads from another site (a README's images are links, see
+ * `readmeSection`, so a publisher cannot see who reads its page); no other
  * site may frame a page.
  *
  * Styles are `unsafe-inline` because the stylesheet is inline, and a style
  * cannot run code.
  * @return {string} the header value
  */
-export func contentSecurityPolicy() {
+export func contentSecurityPolicy() as string {
     def digest as bytes init hash.compute("sha256", encoding.encode("utf-8", THEME_SCRIPT));
     return "default-src 'none'; script-src 'sha256-" + encoding.toText("base64", $digest) +
-        "'; style-src 'unsafe-inline'; img-src 'self' https: data:; " +
+        "'; style-src 'unsafe-inline'; img-src 'self' data:; " +
         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 }
 
 # esc escapes text for element content and quoted attribute values alike, so it
-# must cover both quotes (`html.escape` does since 0.24.0-dev+167; without them
-# the search box's `value` attribute was a reflected XSS). Every page calls this
+# must cover both quotes (`html.escape` does; without them the search box's
+# `value` attribute would be a reflected XSS). Every page calls this
 # one escaper, and `webview_test.j` asserts the quotes are covered.
 func esc(s as string) {
     return html.escape($s);
@@ -488,7 +491,7 @@ func searchFormFor(query as string, size as int, all as bool) {
  * @param raw {string} the parameter as given, "" when absent
  * @return {bool} true for every deck
  */
-export func allDecks(raw as string) {
+export func allDecks(raw as string) as bool {
     return $raw == "1";
 }
 
@@ -557,7 +560,7 @@ func hitList(hits as list of search.Hit, emptyMessage as string) {
  * @param now {int} the current time (Unix seconds), for the featured decks
  * @return {Page} a 200 page
  */
-export func home(db as flatdb.DB, now as int) {
+export func home(db as flatdb.DB, now as int) as Page {
     def picks as json.Value init featured.build($db, search.index($db), $now);
     return homeFrom(len(store.listDecks($db)), $picks);
 }
@@ -569,7 +572,7 @@ export func home(db as flatdb.DB, now as int) {
  * @param picks {json.Value} the cards from `featured.build`
  * @return {Page} a 200 page
  */
-export func homeFrom(total as int, picks as json.Value) {
+export func homeFrom(total as int, picks as json.Value) as Page {
     def count as string init convert.toString($total) + " decks";
     if ($total == 1) {
         $count = "1 deck";
@@ -644,45 +647,81 @@ export def const PAGE_SIZE as int init 100;
  */
 export def const PAGE_SIZES as list of int init [10, 25, 50, 100];
 
-/** The page size a listing uses when `?size=` is absent or not one of `PAGE_SIZES`. */
+/** The page size a listing uses when `?size=` is absent. */
 export def const DEFAULT_PAGE_SIZE as int init 25;
 
+/** What `pageSize` returns for a `?size=` that is not one of `PAGE_SIZES`. */
+export def const MALFORMED_SIZE as int init 0;
+
+/** Why a malformed `?size=` is refused, for the 400. */
+export def const SIZE_PROBLEM as string init "size must be one of 10, 25, 50, 100";
+
 /**
- * Turn a `page` query parameter into a page number: 1 for anything that is not
- * a small positive number. Past the last page is clamped where the listing is
- * known.
+ * Turn a `page` query parameter into a page number, or `MALFORMED_PAGE` when it
+ * is not one; the caller answers that with a 400 (`PAGE_PROBLEM`). Absent ("")
+ * is page 1; otherwise it must be a whole number from 1 to `MAX_PAGE`, digits
+ * only. Past the last page is clamped where the listing is known.
  * @param raw {string} the parameter as given ("" when absent)
- * @return {int} the page, 1-based
+ * @return {int} the page, 1-based, or `MALFORMED_PAGE`
  */
-export func pageNumber(raw as string) {
-    if (len($raw) == 0 or len($raw) > 6) {
+export func pageNumber(raw as string) as int {
+    if ($raw == "") {
         return 1;
+    }
+    if (len($raw) > len(convert.toString(MAX_PAGE))) {
+        return MALFORMED_PAGE;
     }
     for (def ch in strings.chars($raw)) {
         if ($ch < "0" or $ch > "9") {
-            return 1;
+            return MALFORMED_PAGE;
         }
     }
     def n as int init convert.toInt($raw);
-    if ($n < 1) {
-        return 1;
+    if ($n < 1 or $n > MAX_PAGE) {
+        return MALFORMED_PAGE;
     }
     return $n;
 }
 
+/** The highest `?page=` a listing accepts. */
+export def const MAX_PAGE as int init 999999;
+
+/** What `pageNumber` returns for a malformed `?page=`. */
+export def const MALFORMED_PAGE as int init 0;
+
+/** Why a malformed `?page=` is refused, for the 400. */
+export def const PAGE_PROBLEM as string init "page must be a whole number from 1 to 999999";
+
 /**
- * Turn a `size` query parameter into a page size: one of `PAGE_SIZES`, or
- * `DEFAULT_PAGE_SIZE` for anything else.
- * @param raw {string} the parameter as given ("" when absent)
- * @return {int} the page size
+ * A 400 page: the request was malformed.
+ *
+ * The message is plain text and is escaped here, as `notFound` does.
+ * @param message {string} the explanation, as plain text
+ * @return {Page} a 400 page
  */
-export func pageSize(raw as string) {
+export func badRequest(message as string) as Page {
+    def body as string init '<h1>Bad request</h1><p class="lede">' + esc($message) +
+        '</p>' + searchForm("");
+    return Page{status: 400, body: layout("Bad request", $body)};
+}
+
+/**
+ * Turn a `size` query parameter into a page size: one of `PAGE_SIZES`,
+ * `DEFAULT_PAGE_SIZE` when absent, or `MALFORMED_SIZE` for anything else, which
+ * the caller answers with a 400 (`SIZE_PROBLEM`).
+ * @param raw {string} the parameter as given ("" when absent)
+ * @return {int} the page size, or `MALFORMED_SIZE`
+ */
+export func pageSize(raw as string) as int {
+    if ($raw == "") {
+        return DEFAULT_PAGE_SIZE;
+    }
     for (def size in PAGE_SIZES) {
         if ($raw == convert.toString($size)) {
             return $size;
         }
     }
-    return DEFAULT_PAGE_SIZE;
+    return MALFORMED_SIZE;
 }
 
 # lastPage is how many pages a listing of `total` entries has at `size` per
@@ -770,7 +809,7 @@ func pageOf(
  * @param size {int} decks per page, one of `PAGE_SIZES`
  * @return {Page} a 200 page
  */
-export func browse(index as json.Value, page as int, size as int) {
+export func browse(index as json.Value, page as int, size as int) as Page {
     def all as list of int init search.select($index, "");
     def listing as string init pageOf(
         $index,
@@ -793,7 +832,7 @@ export func browse(index as json.Value, page as int, size as int) {
  * @param size {int} results per page, one of `PAGE_SIZES`
  * @return {Page} a 200 page, or a 400 for a query over `search.MAX_QUERY`
  */
-export func results(index as json.Value, query as string, page as int, size as int) {
+export func results(index as json.Value, query as string, page as int, size as int) as Page {
     return resultsIn($index, search.lowered($index), $query, $page, $size, false);
 }
 
@@ -815,7 +854,7 @@ export func resultsIn(
     query as string,
     page as int,
     size as int,
-    all as bool) {
+    all as bool) as Page {
     if (len($query) > search.MAX_QUERY) {
         def body as string init '<h1>Search</h1>' + searchForm("") +
             '<p class="lede">A search can be at most ' +
@@ -942,7 +981,24 @@ func versionRows(db as flatdb.DB, name as string) {
  * @param now {int} the current time (Unix seconds), for the count windows
  * @return {Page} the deck page at 200, or a 404 page
  */
-export func deck(db as flatdb.DB, name as string, now as int) {
+export func deck(db as flatdb.DB, name as string, now as int) as Page {
+    if (not store.hasDeck($db, $name)) {
+        return notFound("No deck named " + $name + " is published here.");
+    }
+    return deckWith($db, $name, $now, readmeSection($db, $name));
+}
+
+/**
+ * `deck` with its README section already rendered (`readmeSection`), so a
+ * server can render it once and serve it from a cache: rendering a README is
+ * the one part of the page whose cost the publisher chooses (H2).
+ * @param db {flatdb.DB} the registry to read
+ * @param name {string} the deck name
+ * @param now {int} the current time (Unix seconds), for the count windows
+ * @param readme {string} the rendered README section, "" for none
+ * @return {Page} the deck page at 200, or a 404 page
+ */
+export func deckWith(db as flatdb.DB, name as string, now as int, readme as string) as Page {
     if (not store.hasDeck($db, $name)) {
         return notFound("No deck named " + $name + " is published here.");
     }
@@ -990,7 +1046,7 @@ export func deck(db as flatdb.DB, name as string, now as int) {
         $body = $body + factsSection($db, $name, $latest);
     }
     $body = $body + statsSection($db, $name, $now);
-    $body = $body + readmeSection($db, $name);
+    $body = $body + $readme;
     $body = $body + '<p class="muted" style="margin-top:2rem">' +
         '<a href="/deck?name=' + $safe + '">This deck as JSON</a></p>';
     return Page{status: 200, body: layout($name, $body)};
@@ -1084,7 +1140,7 @@ func tagRow(db as flatdb.DB, name as string) {
  * @param now {int} the current time (Unix seconds)
  * @return {string} the rendered section, or ""
  */
-export func statsSection(db as flatdb.DB, name as string, now as int) {
+export func statsSection(db as flatdb.DB, name as string, now as int) as string {
     def rec as json.Value init store.getStats($db, $name);
     if (stats.isEmpty($rec)) {
         return "";
@@ -1120,7 +1176,7 @@ export func statsSection(db as flatdb.DB, name as string, now as int) {
  * @param url {string} the recorded clone or artifact URL
  * @return {string} a browsable URL, or "" when it should not be a link
  */
-export func repoLink(url as string) {
+export func repoLink(url as string) as string {
     def out as string init strings.trim($url);
     if (not (strings.startsWith($out, "https://") or
         strings.startsWith($out, "http://"))) {
@@ -1137,7 +1193,7 @@ export func repoLink(url as string) {
  * @param url {string} the browsable URL from `repoLink`
  * @return {string} the label, unescaped
  */
-export func repoLabel(url as string) {
+export func repoLabel(url as string) as string {
     for (def scheme in ["https://", "http://"]) {
         if (strings.startsWith($url, $scheme)) {
             return $url[len($scheme)..len($url)];
@@ -1221,24 +1277,120 @@ func ownerFact(db as flatdb.DB, name as string) {
 /**
  * A deck's rendered README, or "" when it has none.
  *
- * A README is untrusted publisher input, rendered with `markdown.toHtml` alone,
- * which escapes raw HTML and turns a link whose scheme is not http, https or
- * mailto into `#`. Never use `markdown.toHtmlWith`, which opts raw HTML back in.
- * Escaping the source first would double-escape code blocks; the tests fail on
- * an interpreter without safe defaults instead.
+ * A README is untrusted publisher input, parsed with `markdown.parse` and
+ * rendered as `markdown.toHtml` renders, which escapes raw HTML and turns a
+ * link whose scheme is not http, https or mailto into `#`. Never render with
+ * `allowRawHtml`, which opts raw HTML back in. Escaping the source first would
+ * double-escape code blocks; the tests fail on an interpreter without safe
+ * defaults instead.
+ *
+ * Every image becomes a link to it (`imagesAsLinks`): an image loaded from the
+ * publisher's host would tell the publisher who reads the page, and when.
+ *
+ * A README past `store.MAX_README_BYTES` (one recorded before the cap) is not
+ * rendered, and one the renderer refuses (kind "limit": too many nodes, nested
+ * too deep) or fails on is shown as a notice rather than failing the page.
  *
  * Exported so the escaping has its own test.
  * @param db {flatdb.DB} the registry to read
  * @param name {string} the deck name
  * @return {string} the rendered section, or "" when there is no README
  */
-export func readmeSection(db as flatdb.DB, name as string) {
-    def source as string init store.getReadme($db, $name);
+export func readmeSection(db as flatdb.DB, name as string) as string {
+    return readmeHtml(store.getReadme($db, $name));
+}
+
+/**
+ * The README section for a README's text: `readmeSection` without the store,
+ * so a caller can cache it under the text's hash. Pure.
+ * @param source {string} the README's text
+ * @return {string} the rendered section, or "" when it is empty
+ */
+export func readmeHtml(source as string) as string {
     if (strings.trim($source) == "") {
         return "";
     }
-    return '<h2>Readme</h2><div class="readme">' +
-        markdown.toHtml($source) + '</div>';
+    if (len($source) * 4 > store.MAX_README_BYTES and
+        len(encoding.encode("utf-8", $source)) > store.MAX_README_BYTES) {
+        return readmeNotice("This README is too large to display.");
+    }
+    try {
+        return '<h2>Readme</h2><div class="readme">' +
+            doctree.render("html", imagesAsLinks(markdown.parse($source), false)) + '</div>';
+    } catch (err) {
+        if ($err.kind == "limit") {
+            return readmeNotice("This README is too large to display.");
+        }
+        return readmeNotice("This README could not be displayed.");
+    }
+}
+
+/**
+ * How long a README may take to render, in milliseconds. The renderer's cost
+ * grows faster than its input for some shapes (a 64 KiB run of `[a](` took
+ * 57 s), so a render past this is stopped and the README is not shown.
+ */
+export def const README_RENDER_MS as int init 2000;
+
+/**
+ * `readmeHtml` within a time bound: the render runs as a task, which is
+ * cancelled after `ms` (cooperatively, at its next loop), and the README is
+ * then shown as too large. For a server, which caches the result
+ * (`bin/serve` `cachedReadme`), so a slow README costs at most `ms` per cache
+ * period.
+ * @param source {string} the README's text
+ * @param ms {int} the time bound, in milliseconds
+ * @return {string} the rendered section, a notice, or "" when it is empty
+ */
+export func readmeHtmlWithin(source as string, ms as int) as string {
+    def render as task of string init spawn {
+        return readmeHtml($source);
+    };
+    try {
+        return task.waitTimeout($render, $ms);
+    } catch (err) {
+        task.cancel($render);
+        task.discard($render);
+        if ($err.kind == "timeout") {
+            return readmeNotice("This README is too large to display.");
+        }
+        throw $err;
+    }
+}
+
+# readmeNotice is the README section when the README is not shown.
+func readmeNotice(text as string) {
+    return '<h2>Readme</h2><div class="empty">' + esc($text) + '</div>';
+}
+
+/**
+ * A document tree with every image replaced, so that nothing loads until the
+ * reader clicks: by a link to the image with its alt text (the URL where there
+ * is none), or by the alt text alone inside a link, which may not hold another
+ * (a badge, `[![build](img)](ci)`, keeps its outer link). Pure.
+ * @param node {doctree.Node} a parsed tree, or part of one
+ * @param inLink {bool} whether `node` sits inside a link
+ * @return {doctree.Node} the tree without `image` nodes
+ */
+export func imagesAsLinks(node as doctree.Node, inLink as bool) as doctree.Node {
+    if ($node.kind == "image") {
+        def label as string init $node.text;
+        if ($label == "") {
+            $label = $node.url;
+        }
+        def text as doctree.Node init doctree.Node{kind: "text", text: $label};
+        if ($inLink) {
+            return $text;
+        }
+        return doctree.Node{kind: "link", url: $node.url, title: $node.title, children: [$text]};
+    }
+    def out as doctree.Node init $node;
+    def kids as list of doctree.Node init [];
+    for (def child in $node.children) {
+        $kids[] = imagesAsLinks($child, $inLink or $node.kind == "link");
+    }
+    $out.children = $kids;
+    return $out;
 }
 
 /**
@@ -1253,7 +1405,12 @@ export func readmeSection(db as flatdb.DB, name as string) {
  * @param size {int} decks per page, one of `PAGE_SIZES`
  * @return {Page} the scope page at 200, or a 404 page
  */
-export func scope(db as flatdb.DB, index as json.Value, name as string, page as int, size as int) {
+export func scope(
+    db as flatdb.DB,
+    index as json.Value,
+    name as string,
+    page as int,
+    size as int) as Page {
     return scopeIn($db, $index, search.scopeMap($index), $name, $page, $size);
 }
 
@@ -1274,7 +1431,7 @@ export func scopeIn(
     groups as json.Value,
     name as string,
     page as int,
-    size as int) {
+    size as int) as Page {
     def folded as string init deckname.fold(strings.trim($name));
     if (strings.startsWith($folded, "@")) {
         $folded = $folded[1..len($folded)];
@@ -1344,7 +1501,7 @@ func scopeFacts(db as flatdb.DB, folded as string) {
  * @param message {string} the explanation, as plain text
  * @return {Page} a 404 page
  */
-export func notFound(message as string) {
+export func notFound(message as string) as Page {
     def body as string init '<h1>Not found</h1><p class="lede">' + esc($message) +
         '</p>' + searchForm("");
     return Page{status: 404, body: layout("Not found", $body)};
@@ -1358,7 +1515,7 @@ export func notFound(message as string) {
  * @param config {string} the grimoire config to build it ("" for the default)
  * @return {Page} a 404 page explaining how to build that section
  */
-export func sectionMissing(title as string, root as string, config as string) {
+export func sectionMissing(title as string, root as string, config as string) as Page {
     def flag as string init "";
     if (not ($config == "")) {
         $flag = " --config " + esc($config);
@@ -1383,7 +1540,7 @@ export func sectionMissing(title as string, root as string, config as string) {
  * @param index {json.Value} the registry's deck index, from `search.index`
  * @return {Page} a 200 page
  */
-export func tags(index as json.Value) {
+export func tags(index as json.Value) as Page {
     return tagsFrom(search.tagMap($index));
 }
 
@@ -1393,7 +1550,7 @@ export func tags(index as json.Value) {
  * @param groups {json.Value} from `search.tagMap`
  * @return {Page} a 200 page
  */
-export func tagsFrom(groups as json.Value) {
+export func tagsFrom(groups as json.Value) as Page {
     # Only each deck's newest version counts, so a dropped keyword stops grouping
     # the deck and a deck counts once, not once per release.
     def counts as map of string to int init search.countsIn($groups);
@@ -1473,7 +1630,7 @@ func latestKeywords(db as flatdb.DB, name as string) {
  * @param size {int} decks per page, one of `PAGE_SIZES`
  * @return {Page} the tag page at 200, or a 404 page
  */
-export func tag(index as json.Value, name as string, page as int, size as int) {
+export func tag(index as json.Value, name as string, page as int, size as int) as Page {
     return tagIn($index, search.tagMap($index), $name, $page, $size);
 }
 
@@ -1492,7 +1649,7 @@ export func tagIn(
     groups as json.Value,
     name as string,
     page as int,
-    size as int) {
+    size as int) as Page {
     def folded as string init keywords.fold($name);
     # A refused or malformed tag cannot have been stored; a 404 also avoids
     # echoing an arbitrary string into the page.

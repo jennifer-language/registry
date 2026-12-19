@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The feed of new and updated decks, as pure data: `GET /feed.atom` (Atom 1.0),
@@ -38,6 +38,7 @@ use hash;
 use encoding;
 import "flatdb.j" as flatdb;
 import "uri.j" as uri;
+import "html.j" as html;
 import "./store.j" as store;
 import "./deckname.j" as deckname;
 import "./webview.j" as webview;
@@ -167,7 +168,7 @@ export def struct FeedReply {
  * @param db {flatdb.DB} the registry to read
  * @return {json.Value} the items, a JSON list
  */
-export func collect(db as flatdb.DB) {
+export func collect(db as flatdb.DB) as json.Value {
     def keys as list of string init [];
     def found as list of Item init [];
     for (def name in store.listDecks($db)) {
@@ -325,7 +326,7 @@ func itemAt(items as json.Value, i as int) {
  * @param rawQuery {string} the query string as sent, without the "?"
  * @return {Params} the parameters, or a 400 with the reason
  */
-export func params(rawQuery as string) {
+export func params(rawQuery as string) as Params {
     def out as Params init Params{
         status: 200,
         message: "",
@@ -418,7 +419,7 @@ func boundedNumber(s as string, most as int) {
  * @param file {string} the last path segment, as routed
  * @return {ScopeFile} the scope and format, or not ok
  */
-export func scopeFile(file as string) {
+export func scopeFile(file as string) as ScopeFile {
     def out as ScopeFile init ScopeFile{ok: false, scope: "", format: ""};
     if (not strings.startsWith($file, "@")) {
         return $out;
@@ -468,7 +469,7 @@ export func prepare(
     scope as string,
     rawQuery as string,
     now as int,
-    base as string) {
+    base as string) as FeedReply {
     def p as Params init params($rawQuery);
     def empty as list of Item init [];
     def out as FeedReply init FeedReply{
@@ -570,7 +571,7 @@ func etagOf(r as FeedReply) {
  * @param seconds {int} Unix seconds
  * @return {string} e.g. "Fri, 13 Nov 2026 23:27:33 GMT"
  */
-export func httpDate(seconds as int) {
+export func httpDate(seconds as int) as string {
     return time.format(time.fromUnix($seconds), "%a, %d %b %Y %H:%M:%S GMT");
 }
 
@@ -584,7 +585,7 @@ export func httpDate(seconds as int) {
  * @param lastModified {int} the feed's `lastModified`
  * @return {bool} true when a 304 may be answered
  */
-export func unchangedSince(header as string, lastModified as int) {
+export func unchangedSince(header as string, lastModified as int) as bool {
     if ($header == "" or $lastModified <= 0) {
         return false;
     }
@@ -607,7 +608,7 @@ export func unchangedSince(header as string, lastModified as int) {
  * @param r {FeedReply} a reply from `prepare` with status 200
  * @return {string} the document
  */
-export func render(r as FeedReply) {
+export func render(r as FeedReply) as string {
     if ($r.format == RSS) {
         return XML_DECLARATION + xml.encode(rssTree($r));
     }
@@ -664,7 +665,7 @@ func feedId(r as FeedReply) {
  * @param it {Item} the item
  * @return {string} the title
  */
-export func entryTitle(it as Item) {
+export func entryTitle(it as Item) as string {
     return $it.name + " " + $it.version;
 }
 
@@ -675,7 +676,7 @@ export func entryTitle(it as Item) {
  * @param it {Item} the item
  * @return {string} the absolute URL
  */
-export func entryLink(base as string, it as Item) {
+export func entryLink(base as string, it as Item) as string {
     if (deckname.isScoped($it.name)) {
         return $base + "/deck/" + $it.scope + "/" + deckname.deckOf($it.name);
     }
@@ -694,7 +695,7 @@ export func entryLink(base as string, it as Item) {
  * @param it {Item} the item
  * @return {string} the id
  */
-export func entryId(base as string, it as Item) {
+export func entryId(base as string, it as Item) as string {
     def day as string init time.format(time.fromUnix($it.publishedAt), "%Y-%m-%d");
     return "tag:" + hostOf($base) + "," + $day + ":" + $it.name + "/" + $it.version;
 }
@@ -720,7 +721,7 @@ func hostOf(base as string) {
  * @param it {Item} the item
  * @return {string} "new" or "updated"
  */
-export func kindOf(it as Item) {
+export func kindOf(it as Item) as string {
     if ($it.first) {
         return "new";
     }
@@ -742,7 +743,7 @@ func authorOf(it as Item) {
  * @param s {string} the text
  * @return {string} the text without them
  */
-export func xmlSafe(s as string) {
+export func xmlSafe(s as string) as string {
     def out as list of string init [];
     def dropped as bool init false;
     for (def ch in strings.chars($s)) {
@@ -851,8 +852,12 @@ func rssTree(r as FeedReply) {
             $item = xml.append($item, textEl("dc:creator", $author));
         }
         $item = xml.append($item, textEl("category", kindOf($it)));
+        # An item's description is HTML to a reader (the RSS 2.0 profile), so the
+        # summary is HTML-escaped and then XML-encoded: a reader decodes both and
+        # shows the publisher's text, never markup from it. Atom's `summary` is
+        # declared text and is encoded once.
         if (not ($it.summary == "")) {
-            $item = xml.append($item, textEl("description", $it.summary));
+            $item = xml.append($item, textEl("description", html.escape($it.summary)));
         }
         $channel = xml.append($channel, $item);
     }

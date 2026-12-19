@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for apiview.j. Run with:
 #
@@ -19,6 +19,16 @@ func seeded() {
     $db = store.putVersion($db, "ansi", "terminal styling", version("1.0.0", "u1"));
     $db = store.putVersion($db, "ansi", "", version("1.4.3", "u2"));
     $db = store.putVersion($db, "ansi", "", version("2.0.0", "u3"));
+    return $db;
+}
+
+# scopedSeeded is `seeded` under a registry deck name, for the lookups that
+# take only those.
+func scopedSeeded() {
+    def db as flatdb.DB init emptyStore();
+    $db = store.putVersion($db, "@t/ansi", "terminal styling", version("1.0.0", "u1"));
+    $db = store.putVersion($db, "@t/ansi", "", version("1.4.3", "u2"));
+    $db = store.putVersion($db, "@t/ansi", "", version("2.0.0", "u3"));
     return $db;
 }
 
@@ -138,14 +148,14 @@ func testAuthcodeAdvertisesItsEndpointClientAndScopes() {
 func testTrustedPublishingIsANestedObjectWithAProviderList() {
     # specification 4.1: `auth.trustedPublishing.{audience,providers,url}`
     def tp as TrustedPublishing init TrustedPublishing{
-        audience: "registry.example",
+        audience: "https://registry.example",
         providers: ["github-actions"],
         url: "/v1/publish"
     };
     def reply as Reply init discovery(discoveryBase(), "", noAuth(), $tp);
     testing.assertEqual(
         json.asString($reply.body, "/auth/trustedPublishing/audience"),
-        "registry.example");
+        "https://registry.example");
     testing.assertEqual(
         json.asString($reply.body, "/auth/trustedPublishing/providers/0"),
         "github-actions");
@@ -217,7 +227,7 @@ func testGetVersionNotFound() {
 }
 
 func testResolveFound() {
-    def reply as Reply init resolve(seeded(), "ansi", "^1.2.0");
+    def reply as Reply init resolve(scopedSeeded(), "@t/ansi", "^1.2.0");
     testing.assertEqual($reply.status, 200);
     testing.assertTrue(json.asBool($reply.body, "/found"));
     testing.assertEqual(json.asString($reply.body, "/version"), "1.4.3");
@@ -225,13 +235,13 @@ func testResolveFound() {
 }
 
 func testResolveEmptyConstraintMeansAny() {
-    def reply as Reply init resolve(seeded(), "ansi", "");
+    def reply as Reply init resolve(scopedSeeded(), "@t/ansi", "");
     testing.assertEqual($reply.status, 200);
     testing.assertEqual(json.asString($reply.body, "/version"), "2.0.0");
 }
 
 func testResolveNotFound() {
-    def reply as Reply init resolve(seeded(), "ansi", "^3.0.0");
+    def reply as Reply init resolve(scopedSeeded(), "@t/ansi", "^3.0.0");
     testing.assertEqual($reply.status, 404);
     testing.assertFalse(json.asBool($reply.body, "/found"));
 }
@@ -239,6 +249,38 @@ func testResolveNotFound() {
 func testResolveMissingName() {
     def reply as Reply init resolve(emptyStore(), "", "*");
     testing.assertEqual($reply.status, 400);
+}
+
+func testResolveAnswersTheFoldedName() {
+    # names are recorded and served folded, as `/deck` serves them (2.1)
+    def hit as Reply init resolve(scopedSeeded(), "@T/Ansi", "*");
+    testing.assertEqual($hit.status, 200);
+    testing.assertEqual(json.asString($hit.body, "/name"), "@t/ansi");
+    def miss as Reply init resolve(scopedSeeded(), "@T/Ghost", "*");
+    testing.assertEqual($miss.status, 404);
+    testing.assertEqual(json.asString($miss.body, "/name"), "@t/ghost");
+}
+
+func testAMalformedNameIsA400NotAMiss() {
+    # 5.7: a malformed parameter is a 400; a 404 would read as "no such deck"
+    def db as flatdb.DB init scopedSeeded();
+    for (def bad in ["not a name!", "@t/an-si", "@t/", "A\r\nX:1", "ansi"]) {
+        testing.assertEqual(lookupDeck($db, $bad).status, 400);
+        testing.assertContains(
+            json.asString(lookupDeck($db, $bad).body, "/error"),
+            "not a valid deck name");
+        testing.assertEqual(resolve($db, $bad, "*").status, 400);
+        testing.assertContains(
+            json.asString(resolve($db, $bad, "*").body, "/error"),
+            "not a valid deck name");
+    }
+    testing.assertEqual(lookupDeck($db, "").status, 400);
+    testing.assertEqual(lookupDeck($db, "@T/Ansi").status, 200);
+    testing.assertEqual(lookupDeck($db, "@t/ghost").status, 404);
+    # the bare-name path routes refuse only what is outside the grammar
+    testing.assertEqual(getDeck(seeded(), "not a name!").status, 400);
+    testing.assertEqual(getVersion(seeded(), "not a name!", "1.0.0").status, 400);
+    testing.assertEqual(getDeck(seeded(), "ansi").status, 200);
 }
 
 # --- transitive resolve (/resolve-graph) ------------------------------------
@@ -265,9 +307,9 @@ func versionReq(v as string, url as string, requires as map of string to string)
 func testResolveGraphTransitive() {
     def db as flatdb.DB init emptyStore();
     def none as map of string to string init {};
-    $db = store.putVersion($db, "alpha", "", versionReq("1.0.0", "u", {"beta": "^1.0.0"}));
-    $db = store.putVersion($db, "beta", "", versionReq("1.0.0", "u", $none));
-    def reply as Reply init resolveGraph($db, '{"alpha":"^1.0.0"}');
+    $db = store.putVersion($db, "@t/alpha", "", versionReq("1.0.0", "u", {"@t/beta": "^1.0.0"}));
+    $db = store.putVersion($db, "@t/beta", "", versionReq("1.0.0", "u", $none));
+    def reply as Reply init resolveGraph($db, '{"@t/alpha":"^1.0.0"}');
     testing.assertEqual($reply.status, 200);
     testing.assertTrue(json.asBool($reply.body, "/ok"));
     testing.assertEqual(json.length($reply.body, "/resolved"), 2);
@@ -275,7 +317,7 @@ func testResolveGraphTransitive() {
 
 func testResolveGraphUnsatisfiable() {
     def db as flatdb.DB init emptyStore();
-    def reply as Reply init resolveGraph($db, '{"ghost":"*"}');
+    def reply as Reply init resolveGraph($db, '{"@t/ghost":"*"}');
     testing.assertFalse(json.asBool($reply.body, "/ok"));
     testing.assertContains(json.asString($reply.body, "/error"), "no such deck");
 }
@@ -349,8 +391,10 @@ func testTheCanonicalUrlDoesNotDisturbTheRestOfTheDocument() {
 func testAConstraintOutsideTheGrammarIsA400() {
     # a 404 would read as "no such version"
     def db as flatdb.DB init emptyStore();
-    testing.assertEqual(resolve($db, "alpha", "~>1.2").status, 400);
-    testing.assertEqual(resolve($db, "alpha", "^99999999999999999999").status, 400);
+    testing.assertContains(
+        json.asString(resolve($db, "@t/alpha", "~>1.2").body, "/error"),
+        "not a valid version constraint");
+    testing.assertEqual(resolve($db, "@t/alpha", "^99999999999999999999").status, 400);
 }
 
 func testRootsUnderTwoSpellingsAreA400() {
@@ -362,6 +406,10 @@ func testRootsUnderTwoSpellingsAreA400() {
 
 func testABadRootIsA400() {
     testing.assertEqual(resolveGraph(emptyStore(), '{"not a name!":"*"}').status, 400);
+    # a bare root is a bundled module or a local file, never a registry deck
+    def bare as Reply init resolveGraph(emptyStore(), '{"ansi":"*"}');
+    testing.assertEqual($bare.status, 400);
+    testing.assertContains(json.asString($bare.body, "/error"), "@scope/deck");
     testing.assertEqual(resolveGraph(emptyStore(), '{"@t/d":"^abc"}').status, 400);
     testing.assertEqual(resolveGraph(emptyStore(), '{"@t/d":5}').status, 400);
 }
@@ -411,12 +459,14 @@ func testCountedLookupsAndWritesAreNever() {
 }
 
 func testTheTagMovesWithTheDatabaseTheHourAndTheRepresentation() {
-    def base as string init cacheTag(100, 5, 7200, "html");
-    testing.assertEqual(cacheTag(100, 5, 7300, "html"), $base);
-    testing.assertNotEqual(cacheTag(101, 5, 7200, "html"), $base);
-    testing.assertNotEqual(cacheTag(100, 6, 7200, "html"), $base);
-    testing.assertNotEqual(cacheTag(100, 5, 10800, "html"), $base);
-    testing.assertNotEqual(cacheTag(100, 5, 7200, "json"), $base);
+    def base as string init cacheTag("5:100", 7200, "html");
+    testing.assertEqual(cacheTag("5:100", 7300, "html"), $base);
+    testing.assertNotEqual(cacheTag("5:101", 7200, "html"), $base);
+    testing.assertNotEqual(cacheTag("6:100", 7200, "html"), $base);
+    testing.assertNotEqual(cacheTag("5:100", 10800, "html"), $base);
+    testing.assertNotEqual(cacheTag("5:100", 7200, "json"), $base);
+    # a same-size write in one mtime tick differs by its content hash
+    testing.assertNotEqual(cacheTag("5:100:ab", 7200, "html"), cacheTag("5:100:cd", 7200, "html"));
 }
 
 func testSearchAnswersFromTheIndex() {
@@ -439,6 +489,26 @@ func testAnEmptySearchListsEverything() {
 func testAnOverlongSearchIsRefused() {
     testing.assertEqual(search(search.index(seeded()), strings.replicate("a", 201)).status, 400);
     testing.assertEqual(search(search.index(seeded()), strings.replicate("a", 200)).status, 200);
+}
+
+func testTheDeckListingIsSortedByTheWholeName() {
+    # 5.2: every deck name, sorted; the index is in browsing order (deck half
+    # first), which would put @b/aaa before @a/zzz
+    def db as flatdb.DB init emptyStore();
+    for (def name in ["@b/aaa", "@a/zzz", "@a/aaa", "@c/mmm"]) {
+        $db = store.putVersion($db, $name, "", version("1.0.0", "u"));
+    }
+    def reply as Reply init listDecksFrom(search.index($db), 1);
+    testing.assertEqual(
+        json.encode(json.get($reply.body, "/decks")),
+        '["@a/aaa","@a/zzz","@b/aaa","@c/mmm"]');
+}
+
+func testAPageBelowOneIsA400() {
+    # what `webview.pageNumber` makes of a malformed `?page=`
+    def reply as Reply init listDecksFrom(search.index(seeded()), 0);
+    testing.assertEqual($reply.status, 400);
+    testing.assertTrue(json.has($reply.body, "/error"));
 }
 
 func testListDecksFromTheIndexMatchesTheStoreListing() {
@@ -540,5 +610,86 @@ func testResolveCarriesMovedToButNoAlias() {
         "*");
     testing.assertEqual($miss.status, 404);
     testing.assertEqual(json.asString($miss.body, "/movedTo"), "@acme/chat");
-    testing.assertFalse(json.has(resolve($db, "ansi", "*").body, "/movedTo"));
+    testing.assertFalse(json.has(resolve($db, "@acme/chat", "*").body, "/movedTo"));
+}
+
+func testTheDeckRecordCarriesNoReadme() {
+    # M3: the README is the web page's; a client reads the record on every install
+    def db as flatdb.DB init store.putReadme(scopedSeeded(), "@t/ansi", "# Ansi\n\nhello");
+    testing.assertEqual(store.getReadme($db, "@t/ansi"), "# Ansi\n\nhello");
+    def reply as Reply init getDeck($db, "@t/ansi");
+    testing.assertEqual($reply.status, 200);
+    testing.assertFalse(json.has($reply.body, "/readme"));
+    testing.assertEqual(json.asString($reply.body, "/description"), "terminal styling");
+    testing.assertEqual(json.length($reply.body, "/versions"), 3);
+}
+
+# manyDecks is an index of `n` active decks, all matching "@" and "deck".
+func manyDecks(n as int) {
+    def db as flatdb.DB init emptyStore();
+    for (def i in 0..$n) {
+        $db = store.putVersion($db, "@t/deck" + convert.toString($i), "", version("1.0.0", "u"));
+    }
+    return search.index($db);
+}
+
+func testASearchMatchingEveryDeckIsPaged() {
+    # M6: `q=@&all=1` matched every deck and returned the whole index at once
+    def idx as json.Value init manyDecks(150);
+    def low as json.Value init search.lowered($idx);
+    def first as Reply init searchPage($idx, $low, "@", true, 1);
+    testing.assertEqual($first.status, 200);
+    testing.assertEqual(json.length($first.body, "/results"), 100);
+    testing.assertEqual(json.asInt($first.body, "/total"), 150);
+    testing.assertEqual(json.asInt($first.body, "/count"), 150);
+    testing.assertEqual(json.asInt($first.body, "/pages"), 2);
+    def second as Reply init searchPage($idx, $low, "@", true, 2);
+    testing.assertEqual(json.length($second.body, "/results"), 50);
+    testing.assertEqual(json.length(searchPage($idx, $low, "@", true, 3).body, "/results"), 0);
+    testing.assertEqual(searchPage($idx, $low, "@", true, 0).status, 400);
+}
+
+func testASearchAnswersAtMostOnePage() {
+    # M6: whatever the query matches, one reply carries 100 results at most
+    def idx as json.Value init manyDecks(150);
+    def low as json.Value init search.lowered($idx);
+    for (def q in ["", "@", "deck"]) {
+        def r as Reply init searchIn($idx, $low, $q, true);
+        testing.assertEqual(json.length($r.body, "/results"), 100);
+        testing.assertEqual(json.asInt($r.body, "/count"), 150);
+    }
+}
+
+# fannedStore: @t/app 2.0.0 requires @t/new; 1.0.0 requires `wide` other decks.
+func fannedStore(wide as int) {
+    def db as flatdb.DB init emptyStore();
+    def old as map of string to string init {};
+    for (def i in 0..$wide) {
+        def name as string init "@t/old" + convert.toString($i);
+        $old[$name] = "*";
+        $db = store.putVersion($db, $name, "", version("1.0.0", "u"));
+    }
+    def v1 as store.DeckVersion init version("1.0.0", "u");
+    $v1.requires = $old;
+    $db = store.putVersion($db, "@t/app", "", $v1);
+    def v2 as store.DeckVersion init version("2.0.0", "u");
+    $v2.requires = {"@t/new": "*"};
+    $db = store.putVersion($db, "@t/app", "", $v2);
+    return store.putVersion($db, "@t/new", "", version("1.0.0", "u"));
+}
+
+func testResolveGraphCountsWhatTheChosenVersionsNeed() {
+    # M8: 300 decks behind an old version do not refuse the new one's graph
+    def ok as Reply init resolveGraph(fannedStore(300), '{"@t/app": "*"}');
+    testing.assertEqual($ok.status, 200);
+    testing.assertTrue(json.asBool($ok.body, "/ok"));
+    testing.assertEqual(json.length($ok.body, "/resolved"), 2);
+    # chosen, the old version's 300 decks are a reached cap, told apart by reason
+    def capped as Reply init resolveGraph(fannedStore(300), '{"@t/app": "^1.0.0"}');
+    testing.assertEqual($capped.status, 200);
+    testing.assertFalse(json.asBool($capped.body, "/ok"));
+    testing.assertEqual(json.asString($capped.body, "/reason"), "limit");
+    def unsat as Reply init resolveGraph(fannedStore(3), '{"@t/app": "^3.0.0"}');
+    testing.assertFalse(json.asBool($unsat.body, "/ok"));
+    testing.assertFalse(json.has($unsat.body, "/reason"));
 }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * Claiming a scope, and authorising a write under one. The store holds the
@@ -31,19 +31,23 @@ import "./deckname.j" as deckname;
  * The outcome of a claim: the decision, and the store it wants persisted.
  * @field allowed {bool} whether the scope was claimed
  * @field reason {string} why, phrased for the person who will read it
+ * @field code {string} "" when claimed; else why not, as a `policy.Decision`
+ *     code (`policy.INVALID`, `HELD`, `RESERVED`, `DENIED`), which a caller
+ *     maps to a status instead of reading the reason
  * @field db {flatdb.DB} the resulting store
  * @field changed {bool} true when the store was edited and should be saved
  */
 export def struct ClaimResult {
     allowed as bool,
     reason as string,
+    code as string,
     db as flatdb.DB,
     changed as bool
 };
 
 # refuse builds a ClaimResult that leaves the store untouched.
-func refuse(db as flatdb.DB, reason as string) {
-    return ClaimResult{allowed: false, reason: $reason, db: $db, changed: false};
+func refuse(db as flatdb.DB, code as string, reason as string) {
+    return ClaimResult{allowed: false, reason: $reason, code: $code, db: $db, changed: false};
 }
 
 /**
@@ -66,35 +70,37 @@ export func claim(
     who as identity.Subject,
     scope as string,
     reserved as list of string,
-    now as string) {
+    now as string) as ClaimResult {
     def folded as string init deckname.fold($scope);
     if (not deckname.isScopeIdent($folded)) {
-        return refuse($db, "@" + $folded + " is not a valid scope name");
+        return refuse($db, policy.INVALID, "@" + $folded + " is not a valid scope name");
     }
     if ($who.id == "") {
-        return refuse($db, "an unauthenticated caller cannot claim a scope");
+        return refuse($db, policy.DENIED, "an unauthenticated caller cannot claim a scope");
     }
     if (store.hasNamespace($db, $folded)) {
         # The caller may hold that username today while an earlier holder still
         # owns the scope (specification 8.2), so the refusal says which case.
         if (store.ownsNamespace($db, $folded, $who.provider, $who.id)) {
-            return refuse($db, "@" + $folded + " is already yours");
+            return refuse($db, policy.HELD, "@" + $folded + " is already yours");
         }
         # A registered scope with no owner is reserved, not claimed by anyone.
         if (store.getNamespace($db, $folded).subject == "") {
             return refuse(
                 $db,
+                policy.RESERVED,
                 "@" + $folded + " is reserved by this registry; " +
                     "ask an operator if you have a claim to it");
         }
         return refuse(
             $db,
+            policy.HELD,
             "@" + $folded + " is claimed by another account; " +
                 "an operator can reassign it if that is wrong");
     }
     def verdict as policy.Decision init $pol.mayClaim($who, $folded, $reserved);
     if (not $verdict.allowed) {
-        return refuse($db, $verdict.reason);
+        return refuse($db, $verdict.code, $verdict.reason);
     }
     # Claiming an organisation binds the scope to the organisation's id, not the
     # claimant's (8.7); every later write re-checks membership.
@@ -117,7 +123,7 @@ export func claim(
             kind: $kind,
             coOwners: []
         });
-    return ClaimResult{allowed: true, reason: $verdict.reason, db: $out, changed: true};
+    return ClaimResult{allowed: true, reason: $verdict.reason, code: "", db: $out, changed: true};
 }
 
 /**
@@ -141,7 +147,7 @@ export func grant(
     provider as string,
     subject as string,
     login as string,
-    now as string) {
+    now as string) as ClaimResult {
     return grantAs($db, $scope, $provider, $subject, $login, store.SCOPE_USER, $now);
 }
 
@@ -167,10 +173,10 @@ export func grantAs(
     subject as string,
     login as string,
     kind as string,
-    now as string) {
+    now as string) as ClaimResult {
     def folded as string init deckname.fold($scope);
     if (not deckname.isScopeIdent($folded)) {
-        return refuse($db, "@" + $folded + " is not a valid scope name");
+        return refuse($db, policy.INVALID, "@" + $folded + " is not a valid scope name");
     }
     def out as flatdb.DB init store.registerNamespace(
         $db,
@@ -190,7 +196,7 @@ export func grantAs(
     if ($subject == "") {
         $what = "reserved @" + $folded + " (operator-held, unowned)";
     }
-    return ClaimResult{allowed: true, reason: $what, db: $out, changed: true};
+    return ClaimResult{allowed: true, reason: $what, code: "", db: $out, changed: true};
 }
 
 /**
@@ -202,7 +208,10 @@ export func grantAs(
  * @param scope {string} the scope being written under
  * @return {policy.Decision} allow, or refuse with the reason
  */
-export func authorise(db as flatdb.DB, who as identity.Subject, scope as string) {
+export func authorise(
+    db as flatdb.DB,
+    who as identity.Subject,
+    scope as string) as policy.Decision {
     def folded as string init deckname.fold($scope);
     if (not store.hasNamespace($db, $folded)) {
         return policy.deny("@" + $folded + " is not a registered scope");
@@ -257,6 +266,6 @@ func authoriseOrg(ns as store.Namespace, who as identity.Subject, folded as stri
  * @param name {string} the deck name
  * @return {string} the folded scope, or "" for a bare name
  */
-export func scopeOfDeck(name as string) {
+export func scopeOfDeck(name as string) as string {
     return deckname.scopeOf($name);
 }

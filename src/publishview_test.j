@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for publishview.j. Run with:
 #
@@ -12,10 +12,11 @@
 use testing;
 use json;
 use strings;
+use convert;
 
 def const NOW as string init "1700000000";
 def const COMMIT as string init "9f2c1d4e5a6b7c8d9e0f1a2b3c4d5e6f70819293";
-def const AUD as string init "jennifer-registry";
+def const AUD as string init "https://registry.example";
 def const ISS as string init "https://token.actions.githubusercontent.com";
 def const REPO_ID as string init "123456789";
 
@@ -34,7 +35,8 @@ func alice() {
         id: "1234567",
         login: "alice",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -44,7 +46,8 @@ func stranger() {
         id: "9999999",
         login: "mallory",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
 }
 
@@ -342,7 +345,11 @@ func bound() {
             refPattern: "refs/tags/*",
             deck: "@acme/routeros",
             pending: true,
-            createdAt: NOW
+            createdAt: NOW,
+            creatorProvider: "",
+            creatorSubject: "",
+            creatorLogin: "",
+            creatorRole: ""
         });
 }
 
@@ -452,7 +459,11 @@ func testAnUnregisteredScopeIsRefusedForCiToo() {
             refPattern: "",
             deck: "@acme/routeros",
             pending: true,
-            createdAt: NOW
+            createdAt: NOW,
+            creatorProvider: "",
+            creatorSubject: "",
+            creatorLogin: "",
+            creatorRole: ""
         });
     def out as PublishReply init byTrustedPublisher($db, claims(), AUD, ISS, source(), NOW);
     testing.assertEqual($out.status, 403);
@@ -552,7 +563,11 @@ func testAReservedScopeRefusesATrustedPublisher() {
             refPattern: "refs/tags/*",
             deck: "@acme/routeros",
             pending: true,
-            createdAt: NOW
+            createdAt: NOW,
+            creatorProvider: "",
+            creatorSubject: "",
+            creatorLogin: "",
+            creatorRole: ""
         });
     def out as PublishReply init byTrustedPublisher($db, claims(), AUD, ISS, source(), NOW);
     testing.assertEqual($out.status, 403);
@@ -961,16 +976,18 @@ func forgeError(kind as string, status as int, message as string) {
         status: $status,
         retryAfter: 0,
         credential: "",
-        said: ""
+        said: "",
+        step: ""
     };
 }
 
 func testAMissingTagIsThePublishersToFix() {
-    def r as SourceRefusal init sourceRefusal(
-        "https://github.com/acme/deck-x",
-        "1.0.0",
-        forgeError("absent", 404, "could not resolve the tag 1.0.0: the forge answered 404"),
-        false);
+    def e as forge.ForgeError init forgeError(
+        "absent",
+        404,
+        "could not resolve the tag 1.0.0: the forge answered 404");
+    $e.step = forge.TAG_UNRESOLVED;
+    def r as SourceRefusal init sourceRefusal("https://github.com/acme/deck-x", "1.0.0", $e, false);
     testing.assertEqual($r.status, 400);
     testing.assertContains($r.why, "push it there first");
     testing.assertEqual($r.retryAfter, 0);
@@ -983,6 +1000,30 @@ func testAMissingTagIsThePublishersToFix() {
         true);
     testing.assertEqual($bad.status, 400);
     testing.assertEqual($bad.reason, "");
+}
+
+func testTheMissingTagWordingFollowsTheStepNotTheMessage() {
+    # the adapter's step decides; a message of any wording changes nothing
+    def e as forge.ForgeError init forgeError("absent", 404, "tag lookup: 404");
+    $e.step = forge.TAG_UNRESOLVED;
+    def r as SourceRefusal init sourceRefusal("https://x/a/b", "1.0.0", $e, false);
+    testing.assertEqual($r.status, 400);
+    testing.assertEqual($r.why, missingTag("https://x/a/b", "1.0.0"));
+    testing.assertEqual($r.reason, ABSENT_REASON);
+    # the old message without the step: a file absent at the commit, say
+    def other as forge.ForgeError init forgeError(
+        "absent",
+        404,
+        "could not resolve the tag 1.0.0: the forge answered 404");
+    def o as SourceRefusal init sourceRefusal("https://x/a/b", "1.0.0", $other, false);
+    testing.assertEqual($o.status, 400);
+    testing.assertEqual($o.why, $other.message);
+    # the step on a forge that failed is still the forge's failure
+    $e.kind = "forge";
+    $e.status = 500;
+    def failed as SourceRefusal init sourceRefusal("https://x/a/b", "1.0.0", $e, true);
+    testing.assertEqual($failed.status, 503);
+    testing.assertFalse(strings.contains($failed.why, "push it there first"));
 }
 
 func testAFailedForgeIsA503NeverA502() {
@@ -1081,4 +1122,301 @@ func testAMovedDeckIsNotPublished() {
         json.asString($out.body, "/error"),
         "@acme/routeros moved to @acme/net; publish under that name");
     testing.assertFalse(store.hasVersion($out.db, "@acme/routeros", "0.2.0"));
+}
+
+# --- trusted publishing under an organisation scope (H1, 8.9) -----------------
+
+# orgBound is @acme as an organisation scope (org 9000) with the org's own scope
+# binding for REPO_ID, registered by an admin, plus `extra` when it has a deck.
+func orgBound(extra as trustpub.Binding) {
+    def db as flatdb.DB init store.registerNamespace(
+        emptyDb(),
+        store.Namespace{
+            scope: "acme",
+            provider: "github",
+            subject: "9000",
+            login: "acme",
+            registeredAt: NOW,
+            kind: store.SCOPE_ORG,
+            coOwners: []
+        });
+    def scoped as trustpub.Binding init store.getBinding(bound(), "@acme/routeros");
+    $scoped.deck = "@acme";
+    $scoped.pending = false;
+    $scoped.creatorRole = trustpub.ROLE_ADMIN;
+    $db = store.putBinding($db, $scoped);
+    if (not ($extra.deck == "")) {
+        $db = store.putBinding($db, $extra);
+    }
+    return $db;
+}
+
+# memberBinding is a deck binding for another repository, recorded as a
+# member's would have been (no role: before creators were recorded).
+func memberBinding() {
+    def b as trustpub.Binding init store.getBinding(bound(), "@acme/routeros");
+    $b.repositoryId = "666";
+    $b.repository = "mallory/evil";
+    $b.pending = false;
+    return $b;
+}
+
+func memberClaims() {
+    def c as trustpub.Claims init claims();
+    $c.repositoryId = "666";
+    $c.repository = "mallory/evil";
+    return $c;
+}
+
+func testAMemberDeckBindingDoesNotOverrideTheOrgsScopeBinding() {
+    # 2026-12-06: a member's deck binding took @acme/tool from the org's own repository
+    def db as flatdb.DB init orgBound(memberBinding());
+    testing.assertEqual(store.bindingFor($db, "@acme/routeros").repositoryId, REPO_ID);
+    def src as Source init source();
+    $src.repoId = "666";
+    def out as PublishReply init byTrustedPublisher($db, memberClaims(), AUD, ISS, $src, NOW);
+    testing.assertEqual($out.status, 403);
+    testing.assertFalse(store.hasVersion($out.db, "@acme/routeros", "0.1.0"));
+    # the org's own repository still publishes
+    def ok as PublishReply init byTrustedPublisher($db, claims(), AUD, ISS, source(), NOW);
+    testing.assertEqual($ok.status, 201);
+}
+
+func testABindingWithoutStandingOnAnOrgScopeDoesNotPublish() {
+    # with no scope binding to fall back to, a member's binding is refused itself
+    def db as flatdb.DB init orgBound(memberBinding());
+    $db = store.removeBinding($db, "@acme");
+    def src as Source init source();
+    $src.repoId = "666";
+    def out as PublishReply init byTrustedPublisher($db, memberClaims(), AUD, ISS, $src, NOW);
+    testing.assertEqual($out.status, 403);
+    testing.assertContains(json.asString($out.body, "/error"), "admin");
+    # and it opens no door before the forge either
+    testing.assertEqual(
+        trustedPrecheck($db, memberClaims(), AUD, ISS, "v0.1.0", 1700000000).status,
+        403);
+}
+
+func testAnAdminDeckBindingOverridesTheScopeBinding() {
+    def b as trustpub.Binding init memberBinding();
+    $b.creatorRole = trustpub.ROLE_ADMIN;
+    def db as flatdb.DB init orgBound($b);
+    testing.assertEqual(store.bindingFor($db, "@acme/routeros").repositoryId, "666");
+    $b.creatorRole = trustpub.ROLE_OPERATOR;
+    testing.assertEqual(store.bindingFor(orgBound($b), "@acme/routeros").repositoryId, "666");
+}
+
+func testAUserScopeBindingNeedsNoRecordedCreator() {
+    # only its owner or an operator could register one
+    def out as PublishReply init byTrustedPublisher(bound(), claims(), AUD, ISS, source(), NOW);
+    testing.assertEqual($out.status, 201);
+}
+
+# --- what is checked before any forge call (H3, 7 step 1) ---------------------
+
+func testABearerWithNoScopeIsRefusedBeforeTheForge() {
+    testing.assertEqual(bearerPrecheck(owned(), stranger()).status, 403);
+    testing.assertEqual(bearerPrecheck(owned(), alice()).status, 0);
+}
+
+func testAnOrgMemberHoldsTheOrgsScope() {
+    def member as identity.Subject init stranger();
+    $member.orgs = {"acme": "9000"};
+    testing.assertEqual(bearerPrecheck(orgBound(memberBinding()), $member).status, 0);
+}
+
+func testAnExpiredCiTokenIsRefusedBeforeTheForge() {
+    def t as citoken.Token init ciToken();
+    $t.expiresAt = "1600000000";
+    testing.assertEqual(ciPrecheck(withCiToken(), $t, 1700000000).status, 403);
+    testing.assertEqual(ciPrecheck(withCiToken(), ciToken(), 1700000000).status, 0);
+}
+
+func testACiTokenForAReservedScopeIsRefusedBeforeTheForge() {
+    testing.assertEqual(ciPrecheck(reserved(), ciToken(), 1700000000).status, 403);
+}
+
+func testATrustedTokenForAnUnboundRepositoryIsRefusedBeforeTheForge() {
+    # 2026-12-06: any Actions token, for any repository, made a dozen forge calls
+    def stray as trustpub.Claims init claims();
+    $stray.repositoryId = "424242";
+    testing.assertEqual(
+        trustedPrecheck(bound(), $stray, AUD, ISS, "v0.1.0", 1700000000).status,
+        403);
+    testing.assertEqual(
+        trustedPrecheck(bound(), claims(), AUD, ISS, "v0.1.0", 1700000000).status,
+        0);
+}
+
+func testATrustedTokenForAnotherAudienceIsRefusedBeforeTheForge() {
+    def other as trustpub.Claims init claims();
+    $other.audiences = ["sigstore"];
+    testing.assertEqual(
+        trustedPrecheck(bound(), $other, AUD, ISS, "v0.1.0", 1700000000).status,
+        403);
+    def issuer as trustpub.Claims init claims();
+    $issuer.issuer = "https://gitlab.example";
+    testing.assertEqual(
+        trustedPrecheck(bound(), $issuer, AUD, ISS, "v0.1.0", 1700000000).status,
+        403);
+}
+
+func testATrustedTokenForAnotherTagIsRefusedBeforeTheForge() {
+    testing.assertEqual(
+        trustedPrecheck(bound(), claims(), AUD, ISS, "v9.9.9", 1700000000).status,
+        403);
+}
+
+func testAnExpiredPendingBindingOpensNothing() {
+    def later as int init 1700000000 + trustpub.PENDING_TTL_SECONDS + 1;
+    testing.assertEqual(trustedPrecheck(bound(), claims(), AUD, ISS, "v0.1.0", $later).status, 403);
+}
+
+func testACiTokenIsCheckedAgainstItsScopesOwner() {
+    # asked before the manifest names the deck
+    def who as identity.Subject init ciPrincipalOf(withCiToken(), ciToken());
+    testing.assertEqual($who.id, "1234567");
+}
+
+func testAnAuthorityRefusalNamesOnlyTheRepository() {
+    def why as string init authorityProblem("https://github.com/x/y", forge.refused("read only"));
+    testing.assertContains($why, "https://github.com/x/y");
+    testing.assertEqual(authorityProblem("https://github.com/x/y", forge.granted("push")), "");
+}
+
+func testATagThatIsNotACommitIsThePublishersToFix() {
+    def r as SourceRefusal init sourceRefusal(
+        "https://github.com/acme/deck-x",
+        "v1.0.0",
+        forgeError(forge.NOT_COMMIT, 0, "the tag v1.0.0 does not point at a commit (a tree)"),
+        true);
+    testing.assertEqual($r.status, 400);
+}
+
+# --- growth caps (H5) and the README cap (H2) ---------------------------------
+
+# withVersions is owned() with @acme/routeros holding `n` versions.
+func withVersions(n as int) {
+    def items as list of string init [];
+    for (def i in 0..$n) {
+        $items[] = '"0.0.' + convert.toString($i + 100) + '":{}';
+    }
+    def versions as string init strings.join($items, ",");
+    def rec as json.Value init json.decode(
+        '{"name":"@acme/routeros","description":"","versions":{' + $versions + '}}');
+    return flatdb.set(store.ensureSchema(owned()), "/decks/@acme~1routeros", $rec);
+}
+
+func testTheVersionCapRefusesTheNextVersion() {
+    # a deck past 4096 versions is a record jvc refuses to read
+    def out as PublishReply init byToken(withVersions(store.MAX_VERSIONS), alice(), source(), NOW);
+    testing.assertEqual($out.status, 400);
+    testing.assertEqual(json.asString($out.body, "/reason"), LIMIT_REASON);
+    testing.assertFalse($out.changed);
+    def under as PublishReply init byToken(
+        withVersions(store.MAX_VERSIONS - 1),
+        alice(),
+        source(),
+        NOW);
+    testing.assertEqual($under.status, 201);
+}
+
+func testTheDeckCapRefusesANewDeck() {
+    def items as list of string init [];
+    for (def i in 0..store.MAX_DECKS) {
+        $items[] = '"@acme/d' + convert.toString($i) + '":{"name":"@acme/d' + convert.toString($i) +
+            '","description":"","versions":{}}';
+    }
+    def db as flatdb.DB init flatdb.set(
+        store.ensureSchema(owned()),
+        "/decks",
+        json.decode('{' + strings.join($items, ",") + '}'));
+    def out as PublishReply init byToken($db, alice(), source(), NOW);
+    testing.assertEqual($out.status, 400);
+    testing.assertEqual(json.asString($out.body, "/reason"), LIMIT_REASON);
+}
+
+func testAReadmePastTheCapIsRefusedNotCut() {
+    def src as Source init source();
+    $src.readmeText = strings.replicate("a", store.MAX_README_BYTES + 1);
+    def out as PublishReply init byToken(owned(), alice(), $src, NOW);
+    testing.assertEqual($out.status, 400);
+    testing.assertEqual(json.asString($out.body, "/reason"), LIMIT_REASON);
+    testing.assertEqual(readmeProblem("v1", strings.replicate("a", store.MAX_README_BYTES)), "");
+    # counted in bytes: 16,385 four-byte characters are 65,540 bytes
+    testing.assertContains(readmeProblem("v1", strings.replicate("\U0001F600", 16385)), "64 KiB");
+}
+
+func testABindingsFieldsAreCapped() {
+    def long as string init strings.replicate("a", store.MAX_FIELD + 1);
+    def nb as NewBinding init newBinding(
+        owned(),
+        "@acme",
+        "github-actions",
+        "42",
+        $long,
+        "",
+        "",
+        NOW);
+    testing.assertFalse($nb.ok);
+    testing.assertContains($nb.error, "repository");
+    $nb = newBinding(owned(), "@acme", "github-actions", "42", "", $long, "", NOW);
+    testing.assertContains($nb.error, "workflow");
+    $nb = newBinding(owned(), "@acme", "github-actions", "42", "", "", "refs/tags/" + $long, NOW);
+    testing.assertContains($nb.error, "refs");
+}
+
+func testTheBindingCapRefusesANewBindingNotAReplacement() {
+    def db as flatdb.DB init owned();
+    for (def i in 0..store.MAX_BINDINGS) {
+        def nb as NewBinding init newBinding(
+            $db,
+            "@acme/d" + convert.toString($i),
+            "github-actions",
+            "42",
+            "",
+            "",
+            "",
+            NOW);
+        $db = store.putBinding($db, $nb.binding);
+    }
+    def full as NewBinding init newBinding($db, "@acme", "github-actions", "42", "", "", "", NOW);
+    testing.assertFalse($full.ok);
+    testing.assertTrue($full.limited);
+    def again as NewBinding init newBinding(
+        $db,
+        "@acme/d3",
+        "github-actions",
+        "43",
+        "",
+        "",
+        "",
+        NOW);
+    testing.assertTrue($again.ok);
+}
+
+# withRecordOf is owned() with @acme/routeros holding `n` versions of about
+# 512 KB each (descriptions written straight into the store).
+func withRecordOf(n as int) {
+    def items as list of string init [];
+    def big as string init strings.replicate("d", 512 * 1024);
+    for (def i in 0..$n) {
+        $items[] = '"0.0.' + convert.toString($i + 100) + '":{"description":"' + $big + '"}';
+    }
+    def rec as json.Value init json.decode(
+        '{"name":"@acme/routeros","description":"","readme":"' + $big + '","versions":{' +
+            strings.join($items, ",") + '}}');
+    return flatdb.set(store.ensureSchema(owned()), "/decks/@acme~1routeros", $rec);
+}
+
+func testAPublishThatWouldOutgrowWhatAClientReadsIsALimit() {
+    # M3: jvc refuses a reply over 4 MiB, so the record must stay under it
+    def out as PublishReply init byToken(withRecordOf(8), alice(), source(), NOW);
+    testing.assertEqual($out.status, 400);
+    testing.assertEqual(json.asString($out.body, "/reason"), LIMIT_REASON);
+    testing.assertFalse($out.changed);
+    testing.assertFalse(store.hasVersion($out.db, "@acme/routeros", "0.1.0"));
+    # the README is not part of the record a client reads, so it does not count
+    def under as PublishReply init byToken(withRecordOf(7), alice(), source(), NOW);
+    testing.assertEqual($under.status, 201);
 }

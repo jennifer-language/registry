@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # White-box tests for store.j. Run with:
 #
@@ -10,6 +10,7 @@
 # Resolution by bare name and flatdb.DB via the flatdb namespace.
 
 use testing;
+use convert;
 use fs;
 use os;
 
@@ -75,7 +76,7 @@ func testMultipleVersions() {
 
 func testUpdateExistingDeckDescription() {
     # A later put with a non-empty description updates the existing deck record
-    # (regression: this path writes a scalar back through flatdb.set).
+    # (this path writes a scalar back through flatdb.set).
     def db as flatdb.DB init emptyStore();
     $db = putVersion($db, "ansi", "first", sampleVersion("1.0.0", "u1"));
     $db = putVersion($db, "ansi", "second", sampleVersion("1.1.0", "u2"));
@@ -254,7 +255,8 @@ func aRefresh(subject as string, expiresAt as int) {
         login: "alice",
         expiresAt: $expiresAt,
         orgs: {},
-        orgsCheckedAt: 0
+        orgsCheckedAt: 0,
+        orgAdmins: []
     };
 }
 
@@ -280,7 +282,8 @@ func testTheOrganisationsOnARefreshRoundTrip() {
             login: "alice",
             expiresAt: 1800000000,
             orgs: {"acme": "7", "viverto": "42"},
-            orgsCheckedAt: 1700000000
+            orgsCheckedAt: 1700000000,
+            orgAdmins: []
         });
     def rec as Refresh init getRefresh($db, "bbbb");
     testing.assertEqual(len($rec.orgs), 2);
@@ -379,8 +382,8 @@ func testARefreshRecordWithOrgsAsAListReadsWithNone() {
 }
 
 func testPurgeGetsPastARecordInAnOlderShape() {
-    # regression: one such record threw in the purge, so every login and
-    # refresh answered 500 (live, 2026-10-28)
+    # one such record must not throw in the purge, which would answer every
+    # login and refresh with 500
     def db as flatdb.DB init flatdb.set(emptyStore(), "/refreshTokens", json.map());
     $db = flatdb.set($db, "/refreshTokens/aug", legacyRefresh("1756000000"));
     $db = putRefresh($db, "live", aRefresh("42", 1800000000));
@@ -698,7 +701,11 @@ func scopeBinding(key as string, repoId as string) {
         refPattern: "refs/tags/*",
         deck: $key,
         pending: false,
-        createdAt: "1"
+        createdAt: "1",
+        creatorProvider: "",
+        creatorSubject: "",
+        creatorLogin: "",
+        creatorRole: ""
     };
 }
 
@@ -722,7 +729,7 @@ func testReassigningAScopeDropsItsScopeBinding() {
     testing.assertTrue(hasBinding($db, "@beta"));
 }
 
-# --- audit fixes (2026-10-26) ------------------------------------------------
+# --- version order and lookup counts ------------------------------------------
 
 func testFiftyShuffledPlainVersionsSortHighestFirst() {
     def db as flatdb.DB init emptyStore();
@@ -813,7 +820,14 @@ func testARefreshRecordWithOddKeysAndMissingFieldsReads() {
     def db as flatdb.DB init putRefresh(
         emptyStore(),
         "a/b~c",
-        Refresh{subject: "u1", login: "alice", expiresAt: 5, orgs: {"x/y": "9"}, orgsCheckedAt: 0});
+        Refresh{
+            subject: "u1",
+            login: "alice",
+            expiresAt: 5,
+            orgs: {"x/y": "9"},
+            orgsCheckedAt: 0,
+            orgAdmins: []
+        });
     testing.assertTrue(hasRefresh($db, "a/b~c"));
     testing.assertFalse(hasRefresh($db, "a"));
     def rec as Refresh init getRefresh($db, "a/b~c");
@@ -857,4 +871,56 @@ func testAMoveRecordIsSetReadAndCleared() {
     testing.assertFalse(json.has(getDeckJson($db, "@acme/old"), "/movedTo"));
     # an unknown deck has not moved
     testing.assertEqual(movedTo($db, "@acme/ghost"), "");
+}
+
+# --- the file version readers key on ---------------------------------------------
+
+func testTwoSameSizeSavesInOneTickHaveTwoVersions() {
+    # mtime and size alone served (and 304'd) the first copy after the second
+    def dir as string init fs.makeTempDir("", "jvc-store");
+    def path as string init $dir + "/decks.json";
+    fs.writeString($path, '{"a":1}');
+    def st as fs.Stat init fs.stat($path);
+    def now as int init $st.mtimeNanos + 1000;
+    def first as string init versionOf($path, $st, $now);
+    testing.assertEqual(fileVersion($path, $now), $first);
+    # the second save left the stat as it was: same tick, same size
+    fs.writeString($path, '{"a":2}');
+    testing.assertNotEqual(versionOf($path, $st, $now), $first);
+    # once the file has settled, the stat alone names it
+    testing.assertEqual(
+        versionOf($path, $st, $st.mtimeNanos + SETTLE_NANOS),
+        convert.toString($st.mtimeNanos) + ":" + convert.toString($st.size));
+    fs.removeAll($dir);
+}
+
+func refreshFor(subject as string, expiresAt as int) {
+    return Refresh{
+        subject: $subject,
+        login: "x",
+        expiresAt: $expiresAt,
+        orgs: {},
+        orgsCheckedAt: 0,
+        orgAdmins: []
+    };
+}
+
+func testOnlyTheOldestRefreshTokensOfOneAccountAreEvicted() {
+    def db as flatdb.DB init emptyStore();
+    for (def i in 0..5) {
+        $db = putRefresh($db, "a" + convert.toString($i), refreshFor("u1", 100 + $i));
+    }
+    $db = putRefresh($db, "other", refreshFor("u2", 1));
+    $db = evictOldestRefresh($db, "u1", 3);
+    testing.assertEqual(countRefresh($db, "u1"), 3);
+    testing.assertFalse(hasRefresh($db, "a0"));
+    testing.assertFalse(hasRefresh($db, "a1"));
+    testing.assertTrue(hasRefresh($db, "a4"));
+    testing.assertTrue(hasRefresh($db, "other"));
+}
+
+func testOrgAdminsAreKeptWithARefreshToken() {
+    def rec as Refresh init refreshFor("u1", 5);
+    $rec.orgAdmins = ["9000"];
+    testing.assertEqual(getRefresh(putRefresh(emptyStore(), "f", $rec), "f").orgAdmins[0], "9000");
 }

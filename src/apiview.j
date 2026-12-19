@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 
 /**
  * The registry's JSON responses as pure data. Each function maps a registry
@@ -31,6 +31,9 @@ import "./deckname.j" as deckname;
 # The most roots one `/resolve-graph` request may name, so one anonymous request
 # cannot ask for the whole registry.
 export def const MAX_GRAPH_ROOTS as int init 64;
+
+/** The `reason` of a reply refused for a reached cap (`publishview.LIMIT_REASON`). */
+export def const LIMIT_REASON as string init "limit";
 
 # ptrEscape encodes a name as one JSON Pointer token ("~"->"~0", "/"->"~1") so a
 # scoped root key like "@jennifer/routeros" reads as a single key.
@@ -83,7 +86,7 @@ func stringList(items as list of string) {
  *     gated on them
  * @return {Reply} a 200 reply describing the service
  */
-export func index(authOn as bool) {
+export func index(authOn as bool) as Reply {
     def endpoints as list of string init [
         "GET /health",
         "GET /decks",
@@ -131,7 +134,8 @@ func scopeList(scopes as string) {
 /**
  * The `auth.trustedPublishing` members of the discovery document (specification
  * 4.1, 8.9).
- * @field audience {string} the `aud` a CI job must request; "" when trusted
+ * @field audience {string} the `aud` a CI job must request, the origin of the
+ *     registry's `url` (`config.trustpubAudienceOf`); "" when trusted
  *     publishing is off
  * @field providers {list of string} the accepted issuers, e.g. `github-actions`
  * @field url {string} where to present the token, an absolute path
@@ -176,7 +180,7 @@ export func discovery(
     base as json.Value,
     canonicalUrl as string,
     authUrls as map of string to string,
-    trusted as TrustedPublishing) {
+    trusted as TrustedPublishing) as Reply {
     def body as json.Value init $base;
     if (not (strings.trim($canonicalUrl) == "")) {
         $body = json.set($body, "/url", strings.trim($canonicalUrl));
@@ -209,7 +213,7 @@ export func discovery(
  * The health-check response.
  * @return {Reply} a 200 reply with `{ "status": "ok" }`
  */
-export func health() {
+export func health() as Reply {
     def body as json.Value init json.map();
     $body = json.set($body, "/status", "ok");
     return Reply{status: 200, body: $body};
@@ -222,21 +226,51 @@ export def const DECKS_PAGE_SIZE as int init 1000;
  * The deck-listing response: one page of deck names, sorted.
  * @param db {flatdb.DB} the registry to read
  * @param page {int} the 1-based page; past the last one gives an empty list
- * @return {Reply} a 200 reply with `{ "decks": [...], "page", "pages", "total" }`
+ * @return {Reply} a 200 reply with `{ "decks": [...], "page", "pages", "total" }`,
+ *     or a 400 for a page below 1 (a malformed `?page=`, `webview.pageNumber`)
  */
-export func listDecks(db as flatdb.DB, page as int) {
+export func listDecks(db as flatdb.DB, page as int) as Reply {
     return listDecksFrom(search.index($db), $page);
 }
 
 /**
- * The deck-listing response read from the deck index, which is already sorted,
- * so a page costs only its own entries. The server passes its shared index.
+ * The deck-listing response read from the deck index (`listDeckNames` over
+ * `deckNames`).
  * @param index {json.Value} the registry's deck index, from `search.index`
  * @param page {int} the 1-based page; past the last one gives an empty list
- * @return {Reply} a 200 reply with `{ "decks": [...], "page", "pages", "total" }`
+ * @return {Reply} as `listDecks`
  */
-export func listDecksFrom(index as json.Value, page as int) {
-    def total as int init json.length($index, "");
+export func listDecksFrom(index as json.Value, page as int) as Reply {
+    return listDeckNames(deckNames($index), $page);
+}
+
+/**
+ * Every deck name in the index, sorted by the whole folded name, as
+ * specification 5.2 lists them. The index itself is in browsing order (deck
+ * half first, `search.listingOrder`), so the server builds this once per
+ * change of the store, beside the index.
+ * @param index {json.Value} the registry's deck index, from `search.index`
+ * @return {json.Value} a list of the names, sorted
+ */
+export func deckNames(index as json.Value) as json.Value {
+    def names as list of string init [];
+    for (def i in 0..json.length($index, "")) {
+        $names[] = json.asString($index, "/" + convert.toString($i) + "/name");
+    }
+    return stringList(lists.sort($names));
+}
+
+/**
+ * One page of a sorted name list, as `listDecks` answers it.
+ * @param names {json.Value} every deck name, sorted (`deckNames`)
+ * @param page {int} the 1-based page; past the last one gives an empty list
+ * @return {Reply} as `listDecks`
+ */
+export func listDeckNames(names as json.Value, page as int) as Reply {
+    if ($page < 1) {
+        return errorReply(400, "page must be a whole number from 1 up");
+    }
+    def total as int init json.length($names, "");
     def pages as int init math.trunc(($total + DECKS_PAGE_SIZE - 1) / DECKS_PAGE_SIZE);
     if ($pages < 1) {
         $pages = 1;
@@ -249,7 +283,7 @@ export func listDecksFrom(index as json.Value, page as int) {
             $upto = $total;
         }
         for (def i in $from..$upto) {
-            $slice[] = json.asString($index, "/" + convert.toString($i) + "/name");
+            $slice[] = json.asString($names, "/" + convert.toString($i));
         }
     }
     def body as json.Value init json.map();
@@ -271,59 +305,143 @@ export func listDecksFrom(index as json.Value, page as int) {
  * @param query {string} the search query ("" for everything)
  * @return {Reply} a 200 reply with `{ query, count, results }`, or a 400
  */
-export func search(index as json.Value, query as string) {
+export func search(index as json.Value, query as string) as Reply {
     return searchIn($index, search.lowered($index), $query, false);
 }
 
 /**
  * The search response from a prebuilt `search.lowered`, which the server shares
- * between requests instead of lower-casing every entry per query.
+ * between requests instead of lower-casing every entry per query: its first
+ * page (`searchPage`).
  * @param index {json.Value} the registry's deck index, from `search.index`
  * @param lowered {json.Value} from `search.lowered` over that index
  * @param query {string} the search query ("" for everything)
  * @param all {bool} every matching deck; false only the active ones
  *     (`search.isActive`)
- * @return {Reply} a 200 reply with `{ query, count, results }`, or a 400
+ * @return {Reply} as `searchPage`
  */
-export func searchIn(index as json.Value, lowered as json.Value, query as string, all as bool) {
+export func searchIn(
+    index as json.Value,
+    lowered as json.Value,
+    query as string,
+    all as bool) as Reply {
+    return searchPage($index, $lowered, $query, $all, 1);
+}
+
+/** The most results one `/search` reply carries; the rest are on later pages. */
+export def const SEARCH_PAGE_SIZE as int init 100;
+
+/**
+ * One page of the search response, `SEARCH_PAGE_SIZE` results at most, so no
+ * query (`@` matches every deck) answers with the whole index. The body is
+ * `{ query, count, results, page, pages, total }`: `count` and `total` are
+ * the matches on every page, `results` this page's. A page past the last has
+ * an empty `results`; a page below 1, or a query over `search.MAX_QUERY`
+ * characters, is a 400.
+ * @param index {json.Value} the registry's deck index, from `search.index`
+ * @param lowered {json.Value} from `search.lowered` over that index
+ * @param query {string} the search query ("" for everything)
+ * @param all {bool} every matching deck; false only the active ones
+ * @param page {int} the 1-based page
+ * @return {Reply} a 200 reply, or a 400
+ */
+export func searchPage(
+    index as json.Value,
+    lowered as json.Value,
+    query as string,
+    all as bool,
+    page as int) as Reply {
     if (len($query) > search.MAX_QUERY) {
         return errorReply(
             400,
             "query longer than " + convert.toString(search.MAX_QUERY) +
                 " characters");
     }
+    if ($page < 1) {
+        return errorReply(400, "page must be a whole number from 1 up");
+    }
     def found as list of int init search.selectIn($lowered, $query);
     if (not $all) {
         $found = search.active($index, $found);
     }
-    # every deck, in index order: the index itself is the answer, uncopied
-    def results as json.Value init $index;
-    if (not ($all and strings.trim($query) == "")) {
-        $results = search.entries($index, $found);
+    def total as int init len($found);
+    def pages as int init math.trunc(($total + SEARCH_PAGE_SIZE - 1) / SEARCH_PAGE_SIZE);
+    if ($pages < 1) {
+        $pages = 1;
+    }
+    def shown as list of int init [];
+    def from as int init ($page - 1) * SEARCH_PAGE_SIZE;
+    if ($from < $total) {
+        def upto as int init $from + SEARCH_PAGE_SIZE;
+        if ($upto > $total) {
+            $upto = $total;
+        }
+        $shown = $found[$from..$upto];
     }
     def body as json.Value init json.map();
     $body = json.set($body, "/query", $query);
-    $body = json.set($body, "/count", len($found));
-    $body = json.set($body, "/results", $results);
+    $body = json.set($body, "/count", $total);
+    $body = json.set($body, "/results", search.entries($index, $shown));
+    $body = json.set($body, "/page", $page);
+    $body = json.set($body, "/pages", $pages);
+    $body = json.set($body, "/total", $total);
     return Reply{status: 200, body: $body};
+}
+
+/**
+ * Why `name` is not a registry deck name a lookup may ask for, or "". Pure.
+ *
+ * A registry deck name is scoped (specification 2.1): a bare name names a
+ * bundled module or a local file, so a request for one is malformed (400),
+ * not a miss (404).
+ * @param name {string} the name as sent
+ * @return {string} the complaint, or ""
+ */
+export func deckNameProblem(name as string) as string {
+    if (not deckname.isValid($name) or not deckname.isScoped(deckname.fold($name))) {
+        return "not a valid deck name (@scope/deck): " + $name;
+    }
+    return "";
+}
+
+/**
+ * The `GET /deck?name=` lookup: `getDeck` for a registry deck name, 400 for a
+ * missing name or one `deckNameProblem` refuses.
+ * @param db {flatdb.DB} the registry to read
+ * @param name {string} the deck name
+ * @return {Reply} the deck record at 200, or a 404 or 400 error reply
+ */
+export func lookupDeck(db as flatdb.DB, name as string) as Reply {
+    if ($name == "") {
+        return errorReply(400, "missing 'name' query parameter");
+    }
+    def problem as string init deckNameProblem($name);
+    if (not ($problem == "")) {
+        return errorReply(400, $problem);
+    }
+    return getDeck($db, $name);
 }
 
 /**
  * A single deck's full record (name, description, versions, `movedTo` when it
  * moved, and `movedFrom`, the sorted names that moved to it, when any did),
- * 404 when the deck is unknown, 400 when no name is given.
+ * 404 when the deck is unknown, 400 when no name is given or it is outside
+ * the name grammar. A bare name passes, for the `/decks/:name` path route.
  * @param db {flatdb.DB} the registry to read
  * @param name {string} the deck name
  * @return {Reply} the deck record at 200, or a 404 or 400 error reply
  */
-export func getDeck(db as flatdb.DB, name as string) {
+export func getDeck(db as flatdb.DB, name as string) as Reply {
     if ($name == "") {
         return errorReply(400, "missing deck name");
+    }
+    if (not deckname.isValid($name)) {
+        return errorReply(400, "not a valid deck name: " + $name);
     }
     if (not store.hasDeck($db, $name)) {
         return errorReply(404, "no such deck: " + $name);
     }
-    def body as json.Value init store.getDeckJson($db, $name);
+    def body as json.Value init store.getDeckApiJson($db, $name);
     def from as list of string init store.movedFrom($db, $name);
     if (len($from) > 0) {
         def names as json.Value init json.list();
@@ -337,15 +455,18 @@ export func getDeck(db as flatdb.DB, name as string) {
 
 /**
  * A single deck version's record, 404 when the deck or version is unknown, 400
- * when either is missing.
+ * when either is missing or the name is outside the name grammar.
  * @param db {flatdb.DB} the registry to read
  * @param name {string} the deck name
  * @param version {string} the version string
  * @return {Reply} the version record at 200, or a 404 or 400 error reply
  */
-export func getVersion(db as flatdb.DB, name as string, version as string) {
+export func getVersion(db as flatdb.DB, name as string, version as string) as Reply {
     if ($name == "" or $version == "") {
         return errorReply(400, "missing deck name or version");
+    }
+    if (not deckname.isValid($name)) {
+        return errorReply(400, "not a valid deck name: " + $name);
     }
     if (not store.hasVersion($db, $name, $version)) {
         return errorReply(404, "no such version: " + $name + "@" + $version);
@@ -360,17 +481,22 @@ export func getVersion(db as flatdb.DB, name as string, version as string) {
  * `{ found, name, version, kind, url, ref, commit, checksum, description }`,
  * where `ref` / `commit` pin a `git` version and `checksum` pins a `tar.gz`
  * one (the pair the kind does not use is empty); when nothing matches it is a
- * 404 with `{ found: false, name, error }`. A deck that moved
- * (`store.setMovedTo`) adds `movedTo` to either body. A missing name or a
- * constraint outside the grammar is a 400 with `{ error }`.
+ * 404 with `{ found: false, name, error }`, `name` folded either way. A deck
+ * that moved (`store.setMovedTo`) adds `movedTo` to either body. A missing
+ * name, one `deckNameProblem` refuses, or a constraint outside the grammar is
+ * a 400 with `{ error }`.
  * @param db {flatdb.DB} the registry to read
  * @param name {string} the deck name
  * @param constraintExpr {string} the version constraint ("" is treated as "*")
  * @return {Reply} the resolution at 200, a 404 not-found reply, or a 400
  */
-export func resolve(db as flatdb.DB, name as string, constraintExpr as string) {
+export func resolve(db as flatdb.DB, name as string, constraintExpr as string) as Reply {
     if ($name == "") {
         return errorReply(400, "missing 'name' query parameter");
+    }
+    def problem as string init deckNameProblem($name);
+    if (not ($problem == "")) {
+        return errorReply(400, $problem);
     }
     def expr as string init $constraintExpr;
     if ($expr == "") {
@@ -385,7 +511,7 @@ export func resolve(db as flatdb.DB, name as string, constraintExpr as string) {
     if (not $r.found) {
         def miss as json.Value init json.map();
         $miss = json.set($miss, "/found", false);
-        $miss = json.set($miss, "/name", $name);
+        $miss = json.set($miss, "/name", $r.name);
         $miss = json.set($miss, "/error", "no version of " + $name + " satisfies " + $expr);
         return Reply{status: 404, body: withMovedTo($miss, $moved)};
     }
@@ -416,13 +542,15 @@ func withMovedTo(body as json.Value, moved as string) {
  * object of root requirements (deck name -> constraint). Returns the flattened,
  * version-locked graph as `{ ok: true, resolved: [ {name, version, kind, url,
  * ref, commit, checksum, engines, capabilities, description}, ... ] }`, or
- * `{ ok: false, error }` (still a 200) when the graph cannot be satisfied. A
- * malformed `roots` object, or one `rootsProblem` refuses, is a 400.
+ * `{ ok: false, error }` (still a 200) when the graph cannot be satisfied, with
+ * `reason: "limit"` when it reaches `deckcatalog.MAX_GRAPH_DECKS` decks. A
+ * malformed `roots` object, or one `rootsProblem` refuses (more than
+ * `MAX_GRAPH_ROOTS` roots among them), is a 400.
  * @param db {flatdb.DB} the registry to read
  * @param rootsJson {string} a JSON object of name -> constraint
  * @return {Reply} the flattened resolution, or an error reply
  */
-export func resolveGraph(db as flatdb.DB, rootsJson as string) {
+export func resolveGraph(db as flatdb.DB, rootsJson as string) as Reply {
     def roots as map of string to string init {};
     try {
         def doc as json.Value init json.decode($rootsJson);
@@ -441,6 +569,11 @@ export func resolveGraph(db as flatdb.DB, rootsJson as string) {
     if (not $g.ok) {
         $body = json.set($body, "/ok", false);
         $body = json.set($body, "/error", $g.error);
+        # A reached cap is not an unsatisfiable graph: marked so a client never
+        # reads the message to tell them apart.
+        if ($g.limited) {
+            $body = json.set($body, "/reason", LIMIT_REASON);
+        }
         return Reply{status: 200, body: $body};
     }
     $body = json.set($body, "/ok", true);
@@ -474,13 +607,14 @@ export func resolveGraph(db as flatdb.DB, rootsJson as string) {
 /**
  * Why a set of resolution roots cannot be resolved as asked, or "". Pure.
  *
- * Refuses too many roots, invalid names, two spellings of one folded name
+ * Refuses too many roots, names `deckNameProblem` refuses (a bare root is a
+ * bundled module or a local file, never a registry deck), two spellings of one folded name
  * (they would resolve as two decks at two versions), and constraints outside
  * the grammar. The caller answers each with a `400`.
  * @param roots {map of string to string} deck name to constraint, as sent
  * @return {string} the complaint, or ""
  */
-export func rootsProblem(roots as map of string to string) {
+export func rootsProblem(roots as map of string to string) as string {
     if (len($roots) > MAX_GRAPH_ROOTS) {
         return "too many roots: at most " + convert.toString(MAX_GRAPH_ROOTS) +
             " may be resolved in one request";
@@ -488,8 +622,9 @@ export func rootsProblem(roots as map of string to string) {
     def seen as map of string to bool init {};
     for (def name in $roots) {
         def folded as string init deckname.fold($name);
-        if (not deckname.isValid($folded)) {
-            return "not a valid deck name: " + $name;
+        def problem as string init deckNameProblem($name);
+        if (not ($problem == "")) {
+            return $problem;
         }
         if (maps.has($seen, $folded)) {
             return $name + " is named twice, under two spellings";
@@ -510,7 +645,7 @@ export func rootsProblem(roots as map of string to string) {
  * @param path {string} the request path
  * @return {int} the major asked for, or 0
  */
-export func versionOfPath(path as string) {
+export func versionOfPath(path as string) as int {
     if (not strings.startsWith($path, "/v")) {
         return 0;
     }
@@ -545,7 +680,7 @@ export func versionOfPath(path as string) {
  * @param supported {list of int} the majors this registry serves
  * @return {Reply} a 400 naming the supported versions, or status 0
  */
-export func unsupportedVersion(path as string, supported as list of int) {
+export func unsupportedVersion(path as string, supported as list of int) as Reply {
     def asked as int init versionOfPath($path);
     if ($asked == 0) {
         return Reply{status: 0, body: json.map()};
@@ -578,7 +713,7 @@ export func unsupportedVersion(path as string, supported as list of int) {
  * @param path {string} the request path, with or without the `/v1` prefix
  * @return {bool} true when a matching tag may be answered with `304`
  */
-export func isConditional(method as string, path as string) {
+export func isConditional(method as string, path as string) as bool {
     if (not ($method == "GET" or $method == "HEAD")) {
         return false;
     }
@@ -600,20 +735,19 @@ export func isConditional(method as string, path as string) {
 }
 
 /**
- * The validator for a conditional read: the database file's size and change
- * time, the hour, and which representation was asked for. Pure.
+ * The validator for a conditional read: the database file's version, the hour,
+ * and which representation was asked for. Pure.
  *
- * Every write changes the file, so any edit makes a new tag. The hour bounds
- * how stale the clock-relative counts on deck pages can be. The representation
- * is included because one URL serves both HTML and JSON.
- * @param sizeBytes {int} the database file's size
- * @param mtimeNanos {int} its modification time
+ * Every write changes the version (`store.fileVersion`, which tells apart two
+ * same-size writes inside one mtime tick), so any edit makes a new tag. The
+ * hour bounds how stale the clock-relative counts on deck pages can be. The
+ * representation is included because one URL serves both HTML and JSON.
+ * @param version {string} the database file's version, from `store.fileVersion`
  * @param now {int} the current time (Unix seconds)
  * @param kind {string} the representation, as `webapi.wants` names it
  * @return {string} the tag, unquoted
  */
-export func cacheTag(sizeBytes as int, mtimeNanos as int, now as int, kind as string) {
-    return convert.toString($sizeBytes) + "-" + convert.toString($mtimeNanos) + "-" +
-        convert.toString($now // 3600) + "-" + $kind;
+export func cacheTag(version as string, now as int, kind as string) as string {
+    return $version + "-" + convert.toString($now // 3600) + "-" + $kind;
 }
 
