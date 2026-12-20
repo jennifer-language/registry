@@ -1,7 +1,7 @@
 #!/usr/bin/env -S jennifer serve
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <jennifer@mplx.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 #
 # serve: the deck registry's HTTP API and website. A thin `webapi` app; each
 # handler reads the store and delegates status and body to the view modules
@@ -26,6 +26,7 @@ use path;
 use task;
 use crypto;
 use encoding;
+use hash;
 import "flatdb.j" as flatdb;
 import "web.j" as web;
 import "webapi.j" as webapi;
@@ -62,6 +63,7 @@ import "../src/policy/derived.j" as derivedPolicy;
 import "../src/policy/firstcome.j" as firstcomePolicy;
 import "../src/reserved.j" as reserved;
 import "../src/throttle.j" as throttle;
+import "ipnet.j" as ipnet;
 import "../src/outbound.j" as outbound;
 import "../src/feedview.j" as feedview;
 import "ratelimit.j" as ratelimit;
@@ -83,6 +85,7 @@ if (fs.exists($configPath)) {
 def envNames as list of string init [
     "REGISTRY_URL",
     "REGISTRY_CLIENT_IP_HEADER",
+    "REGISTRY_TRUSTED_PROXIES",
     "REGISTRY_POLICY",
     "REGISTRY_ADDR",
     "REGISTRY_DB",
@@ -95,9 +98,11 @@ def envNames as list of string init [
     "REGISTRY_IDENTITY_CLIENTID",
     "REGISTRY_IDENTITY_SECRET",
     "REGISTRY_IDENTITY_SCOPES",
+    "REGISTRY_IDENTITY_TRUST_USERNAMES",
     "REGISTRY_ORG_MAX_AGE",
     "REGISTRY_AUTH_RATE_LIMIT",
     "REGISTRY_WRITE_RATE_LIMIT",
+    "REGISTRY_PUBLISH_RATE_LIMIT",
     "REGISTRY_READ_RATE_LIMIT",
     "REGISTRY_TOKEN_KEY",
     "REGISTRY_FORGE",
@@ -128,9 +133,16 @@ def env as map of string to string init $read.values;
 
 def cfg as config.Config;
 try {
-    $cfg = config.applyEnv(config.applyToml(config.defaults(), $configText), $env);
+    $cfg = config.applyToml(config.defaults(), $configText);
 } catch (err) {
     io.eprintf("cannot read %s: %s\n", $configPath, $err.message);
+    exit 1;
+}
+# A variable that cannot be read (a number that is not one) stops the boot.
+try {
+    $cfg = config.applyEnv($cfg, $env);
+} catch (err) {
+    io.eprintf("configuration: %s\n", $err.message);
     exit 1;
 }
 
@@ -139,6 +151,14 @@ def complaint as string init config.problem($cfg);
 if (not ($complaint == "")) {
     io.eprintf("configuration: %s\n", $complaint);
     exit 1;
+}
+
+# The proxies whose client-address header and `CF-Ray` are believed
+# (`throttle.isTrustedPeer`); none unless configured.
+def trustedProxies as list of ipnet.Network init throttle.networks($cfg.trustedProxies);
+if (not ($cfg.clientIpHeader == "") and len($trustedProxies) == 0) {
+    io.eprintf("warning: clientIpHeader is set but trustedProxies is empty, so the header " +
+        "is ignored and every client is its connection's peer\n");
 }
 
 def dbPath as string init $cfg.dbPath;
@@ -255,12 +275,16 @@ def authOn as bool init authview.enabled($auth);
 # consults it.
 def authLimiter as ratelimit.Limiter init throttle.limiter($cfg.authRateLimit);
 
-# Section 11, the other two budgets: writes per authenticated subject (per
-# address until a credential is known), and the two reads that cost real CPU,
-# `/resolve-graph` and a full `/search` listing, per address. 0 turns one off.
+# Section 11, the other budgets: writes per authenticated subject (per address
+# until a credential is known); publishes, each a dozen forge calls, per
+# subject, CI token or trusted repository id (per address for a refused
+# credential); and the two reads that cost real CPU, `/resolve-graph` and a
+# full `/search` listing, per address. 0 turns one off.
 def writeRateLimit as int init $cfg.writeRateLimit;
+def publishRateLimit as int init $cfg.publishRateLimit;
 def readRateLimit as int init $cfg.readRateLimit;
 def writeLimiter as ratelimit.Limiter init throttle.limiter($writeRateLimit);
+def publishLimiter as ratelimit.Limiter init throttle.limiter($publishRateLimit);
 def readLimiter as ratelimit.Limiter init throttle.limiter($readRateLimit);
 
 # The provider's discovery document, fetched once at boot (12.2) and carried in
@@ -320,13 +344,16 @@ def outboundCalls as kv.Store init kv.open();
 # forge token. `config.problem` has already refused a setting that cannot work.
 def sourceAuthority as string init config.sourceAuthorityOf($cfg);
 
-# Trusted publishing (8.9), on only when an audience and issuer are configured.
-# The audience is public (advertised in discovery); checking it stops a token
-# minted for another service being replayed here.
-def tpAudience as string init $cfg.trustpubAudience;
+# Trusted publishing (8.9), on only when trustedPublishing.audience and an
+# issuer are configured. The audience verified and advertised is always the
+# origin of `url` (`config.problem` has refused a configured one that differs):
+# the value a client derives from the registry URL it was given, so a token
+# minted for another service or registry is refused here.
+def tpAudience as string init config.trustpubAudienceOf($cfg);
 def tpProvider as string init $cfg.trustpubProvider;
 def tpIssuer as string init trustpub.expectedIssuer($tpProvider, $cfg.trustpubIssuer);
-def tpOn as bool init not (strings.trim($tpAudience) == "") and not ($tpIssuer == "");
+def tpOn as bool init not (strings.trim($cfg.trustpubAudience) == "") and
+    not ($tpAudience == "") and not ($tpIssuer == "");
 
 # The issuer's key set, fetched once at boot so a publish does not depend on the
 # issuer being reachable. A key rotation needs a restart.
@@ -489,29 +516,38 @@ func apiIndex(ctx as web.Context) {
 }
 
 /**
- * GET /search?q=: deck search, as a paged HTML page or as JSON. Both read the
- * same shared index, and list only active decks unless `?all=1`.
+ * GET /search?q=&page=: deck search, as a paged HTML page or as paged JSON.
+ * Both read the same shared index, and list only active decks unless `?all=1`.
  * @param ctx {web.Context} the request context
  */
 func apiSearch(ctx as web.Context) {
     def query as string init web.query($ctx, "q");
     def all as bool init webview.allDecks(web.query($ctx, "all"));
+    def at as int init pageOf($ctx);
     if (webapi.wants($ctx) == "html") {
+        if (badListing($ctx, $at)) {
+            return;
+        }
         def page as webview.Page init webview.resultsIn(
             sharedIndex(),
             sharedLowered(),
             $query,
-            pageOf($ctx),
+            $at,
             sizeOf($ctx),
             $all);
         web.html($ctx, $page.status, $page.body);
         return;
     }
-    # An empty query serialises the whole index (about 1 MB at 5,000 decks).
+    if (badPage($ctx, $at)) {
+        return;
+    }
+    # A reply holds `view.SEARCH_PAGE_SIZE` results at most, whatever the query
+    # matches; an empty query, a crawler walking the listing, still counts
+    # against the read budget.
     if (strings.trim($query) == "" and readThrottled($ctx)) {
         return;
     }
-    def reply as view.Reply init view.searchIn(sharedIndex(), sharedLowered(), $query, $all);
+    def reply as view.Reply init view.searchPage(sharedIndex(), sharedLowered(), $query, $all, $at);
     webapi.sendJson($ctx, $reply.status, $reply.body);
 }
 
@@ -523,21 +559,83 @@ func apiSearch(ctx as web.Context) {
  */
 func siteDeck(ctx as web.Context) {
     def name as string init "@" + web.param($ctx, "scope") + "/" + web.param($ctx, "deck");
+    # Checked before the redirect, which would carry the name into `Location`:
+    # a name outside the grammar cannot be a deck, so it is a 404 like any other.
+    if (not deckname.isValid($name)) {
+        def missing as webview.Page init webview.notFound("no such deck: " + $name);
+        web.html($ctx, $missing.status, $missing.body);
+        return;
+    }
     # One URL per deck: a differently cased spelling is redirected to the folded
     # one rather than rendered as a second page.
     def folded as string init deckname.fold($name);
     def canonical as string init "/deck/" + $folded[1..len($folded)];
-    if (not (web.path($ctx) == $canonical)) {
+    # The path as sent: `web.path` may drop a trailing slash.
+    if (not (httpd.path($ctx.req) == $canonical)) {
         web.redirect($ctx, 301, $canonical);
         return;
     }
-    def page as webview.Page init webview.deck(sharedStore(), $folded, nowSeconds());
+    def db as flatdb.DB init sharedStore();
+    if (not store.hasDeck($db, $folded)) {
+        def none as webview.Page init webview.deck($db, $folded, nowSeconds());
+        web.html($ctx, $none.status, $none.body);
+        return;
+    }
+    def readme as string init cachedReadme($ctx, store.getReadme($db, $folded));
+    def page as webview.Page init webview.deckWith($db, $folded, nowSeconds(), $readme);
     web.html($ctx, $page.status, $page.body);
 }
 
-# pageOf reads a listing's `?page=` parameter.
+# How long a rendered README stays cached. Keyed by its text's hash, so a new
+# README is a new key and nothing needs invalidating; the TTL only bounds the
+# memory held for decks nobody views.
+def const README_TTL_SECONDS as int init 3600;
+
+# cachedReadme is a README's rendered section (`webview.readmeHtmlWithin`),
+# rendered once per text, within `webview.README_RENDER_MS`, and kept in the
+# shared store, so a page view renders it at most once an hour (H2): one reader
+# renders while concurrent ones wait for it. A request already answered by the
+# respond timeout renders nothing.
+func cachedReadme(ctx as web.Context, source as string) {
+    if (strings.trim($source) == "") {
+        return "";
+    }
+    def key as string init "readme " +
+        encoding.toText("hex", hash.compute("sha256", encoding.encode("utf-8", $source)));
+    if (kv.has($shared, $key) or awaitBuild($key, $key)) {
+        # "" when it expired between the two calls; rendered again below
+        def kept as string init kv.get($shared, $key);
+        if (not ($kept == "")) {
+            return $kept;
+        }
+    }
+    if (not web.isOpen($ctx)) {
+        return "";
+    }
+    def rendered as string init webview.readmeHtmlWithin($source, webview.README_RENDER_MS);
+    kv.set($shared, $key, $rendered, README_TTL_SECONDS);
+    kv.delete($shared, "parsing " + $key);
+    return $rendered;
+}
+
+# pageOf reads a listing's `?page=` parameter; `badPage` refuses a malformed one.
 func pageOf(ctx as web.Context) {
     return webview.pageNumber(web.query($ctx, "page"));
+}
+
+# badPage answers `400` in the representation asked for, and returns true, when
+# `page` is what `webview.pageNumber` makes of a malformed `?page=`.
+func badPage(ctx as web.Context, page as int) {
+    if (not ($page == webview.MALFORMED_PAGE)) {
+        return false;
+    }
+    if (webapi.wants($ctx) == "html") {
+        def refused as webview.Page init webview.badRequest(webview.PAGE_PROBLEM);
+        web.html($ctx, $refused.status, $refused.body);
+        return true;
+    }
+    webapi.fail($ctx, 400, webview.PAGE_PROBLEM);
+    return true;
 }
 
 # sizeOf reads an HTML listing's `?size=` parameter.
@@ -545,12 +643,30 @@ func sizeOf(ctx as web.Context) {
     return webview.pageSize(web.query($ctx, "size"));
 }
 
+# badListing is `badPage` for an HTML listing, which also takes `?size=`: a
+# size outside `webview.PAGE_SIZES` is a 400 too, never the default.
+func badListing(ctx as web.Context, page as int) {
+    if (badPage($ctx, $page)) {
+        return true;
+    }
+    if (not (sizeOf($ctx) == webview.MALFORMED_SIZE)) {
+        return false;
+    }
+    def refused as webview.Page init webview.badRequest(webview.SIZE_PROBLEM);
+    web.html($ctx, $refused.status, $refused.body);
+    return true;
+}
+
 /**
  * GET /browse?page=&size=: every deck, a page at a time.
  * @param ctx {web.Context} the request context
  */
 func siteBrowse(ctx as web.Context) {
-    def page as webview.Page init webview.browse(sharedIndex(), pageOf($ctx), sizeOf($ctx));
+    def at as int init pageOf($ctx);
+    if (badListing($ctx, $at)) {
+        return;
+    }
+    def page as webview.Page init webview.browse(sharedIndex(), $at, sizeOf($ctx));
     web.html($ctx, $page.status, $page.body);
 }
 
@@ -569,11 +685,15 @@ func siteTags(ctx as web.Context) {
  */
 func siteTag(ctx as web.Context) {
     def name as string init web.param($ctx, "name");
+    def at as int init pageOf($ctx);
+    if (badListing($ctx, $at)) {
+        return;
+    }
     def page as webview.Page init webview.tagIn(
         sharedIndex(),
         sharedTagMap(),
         $name,
-        pageOf($ctx),
+        $at,
         sizeOf($ctx));
     web.html($ctx, $page.status, $page.body);
 }
@@ -584,12 +704,16 @@ func siteTag(ctx as web.Context) {
  */
 func siteScope(ctx as web.Context) {
     def name as string init web.param($ctx, "name");
+    def at as int init pageOf($ctx);
+    if (badListing($ctx, $at)) {
+        return;
+    }
     def page as webview.Page init webview.scopeIn(
         sharedStore(),
         sharedIndex(),
         sharedScopeMap(),
         $name,
-        pageOf($ctx),
+        $at,
         sizeOf($ctx));
     web.html($ctx, $page.status, $page.body);
 }
@@ -726,7 +850,8 @@ func apiDiscovery(ctx as web.Context) {
         url: ""
     };
     if ($tpOn) {
-        # A CI job must name this audience when minting its token.
+        # A CI job must name this audience, the origin of `url`, when minting
+        # its token.
         $trusted.audience = $tpAudience;
         $trusted.providers = [$tpProvider];
         $trusted.url = PUBLISH_PATH;
@@ -753,9 +878,10 @@ func apiDiscovery(ctx as web.Context) {
 # reader.
 def shared as kv.Store init kv.open();
 
-# How long a parsed copy is served before it is parsed again, even if the file
-# looks unchanged. The key is mtime and size, which a write within one mtime
-# tick at the same size leaves unchanged; this bounds how long it goes unseen.
+# How long a parsed copy is kept before it is parsed again, even if the file is
+# unchanged; it bounds how stale the clock-relative parts (featured decks) get.
+# The key is `store.fileVersion`, which tells apart two same-size writes in one
+# mtime tick by their content.
 def const SHARED_TTL_SECONDS as int init 30;
 
 # sharedStore is the registry as of now, parsed once per change of the file and
@@ -783,7 +909,8 @@ func sharedStore() {
 }
 
 # The shared read values: the deck index (`search.index`), the three lookups
-# derived from it (`search.lowered`, `tagMap`, `scopeMap`) and the landing
+# derived from it (`search.lowered`, `tagMap`, `scopeMap`), the sorted deck
+# names `GET /decks` lists (`view.deckNames`) and the landing
 # page's featured decks (`featured.build`), built once per change of the file
 # and shared like the store. Every listing and search reads them; building the
 # index sorts every deck's versions (about 0.7 s at 5,000 decks), the three
@@ -809,6 +936,12 @@ func sharedTagMap() {
 
 func sharedScopeMap() {
     return sharedPart("scopes");
+}
+
+# sharedNames is every deck name sorted by the whole name (`view.deckNames`),
+# the order `GET /decks` lists; the index is in browsing order.
+func sharedNames() {
+    return sharedPart("names");
 }
 
 # sharedFeatured is the landing page's featured decks (`featured.build`), built
@@ -839,7 +972,7 @@ func sharedFeedItems() {
     return $items;
 }
 
-# sharedPart is one of the five by name. One reader builds all five while the
+# sharedPart is one of the six by name. One reader builds all six while the
 # rest wait on the index's marker; a part missing after the build (expired
 # between two calls) is rebuilt from the index that was just filed.
 func sharedPart(name as string) {
@@ -857,7 +990,7 @@ func sharedPart(name as string) {
     }
     def index as json.Value init search.index(sharedStore());
     keepShared("current index", "index " + $version, $index);
-    for (def part in ["lowered", "tags", "scopes", "featured"]) {
+    for (def part in ["lowered", "tags", "scopes", "names", "featured"]) {
         keepShared("current " + $part, $part + " " + $version, partOf($part, $index));
     }
     return partOf($name, $index);
@@ -869,15 +1002,15 @@ func partOf(name as string, index as json.Value) {
         when "lowered" { return search.lowered($index); }
         when "tags" { return search.tagMap($index); }
         when "scopes" { return search.scopeMap($index); }
+        when "names" { return view.deckNames($index); }
         when "featured" { return featured.build(sharedStore(), $index, nowSeconds()); }
     }
     return $index;
 }
 
-# fileVersion names the registry file's current version by its mtime and size.
+# fileVersion names the registry file's current content (`store.fileVersion`).
 func fileVersion() {
-    def st as fs.Stat init fs.stat($dbPath);
-    return convert.toString($st.mtimeNanos) + ":" + convert.toString($st.size);
+    return store.fileVersion($dbPath, time.unixNanos(time.now()));
 }
 
 # keepShared files a freshly built value for every reader, releases readers
@@ -967,13 +1100,15 @@ func requestText(ctx as web.Context) {
 
 # throttled answers `429` with `Retry-After` and returns true when `key` has
 # used its budget in `limiter` for the window; a limit of 0 is no budget. `what`
-# names the budget in the reply and the log.
+# names the budget in the reply and the log. `publish` records the `429` for the
+# publish summary, which would otherwise log the refusal as a handler that threw.
 func throttled(
     ctx as web.Context,
     limiter as ratelimit.Limiter,
     limit as int,
     key as string,
-    what as string) {
+    what as string,
+    publish as bool) {
     if ($limit == 0) {
         return false;
     }
@@ -988,6 +1123,9 @@ func throttled(
     };
     # Debug: under a flood this is one line per refused request.
     audit.write(sinkOf($ctx), audit.event("debug", "rate limited", $fields));
+    if ($publish) {
+        notePublish($ctx, PUBLISH_STATUS_KEY, "429");
+    }
     web.setHeader($ctx, "Retry-After", convert.toString($got.retryAfter));
     webapi.fail(
         $ctx,
@@ -1000,23 +1138,28 @@ func throttled(
 # clientKey is the budget a connection's client counts against (`throttle.keyOf`
 # over the address, with the trusted header honoured).
 func clientKey(ctx as web.Context) {
-    return throttle.keyOf(audit.clientOf(forwardedFor($ctx), web.remoteAddr($ctx)));
+    return throttle.keyOf(clientOf($ctx).address);
 }
 
 # authThrottled is the `/auth` budget per client address.
 func authThrottled(ctx as web.Context) {
-    return throttled($ctx, $authLimiter, $cfg.authRateLimit, clientKey($ctx), "login");
+    return throttled($ctx, $authLimiter, $cfg.authRateLimit, clientKey($ctx), "login", false);
 }
 
 # writeThrottled is the write budget, per authenticated subject where one is
 # known (the caller passes the key), else per client address.
 func writeThrottled(ctx as web.Context, key as string) {
-    return throttled($ctx, $writeLimiter, $writeRateLimit, $key, "write");
+    return throttled($ctx, $writeLimiter, $writeRateLimit, $key, "write", false);
+}
+
+# publishThrottled is the publish budget, which records its `429`.
+func publishThrottled(ctx as web.Context, key as string) {
+    return throttled($ctx, $publishLimiter, $publishRateLimit, $key, "publish", true);
 }
 
 # readThrottled is the budget for the two reads that cost real CPU, per address.
 func readThrottled(ctx as web.Context) {
-    return throttled($ctx, $readLimiter, $readRateLimit, clientKey($ctx), "read");
+    return throttled($ctx, $readLimiter, $readRateLimit, clientKey($ctx), "read", false);
 }
 
 /**
@@ -1116,6 +1259,10 @@ func apiAuthRefresh(ctx as web.Context) {
 # be read from one place and installed from another. The tag goes into those API
 # paths too, so it must not be able to redirect them.
 func publishRequestProblem(repository as string, tag as string) {
+    # Lengths first (`forge.MAX_REQUEST_FIELD`), before either is parsed or quoted.
+    if (len($tag) > forge.MAX_REQUEST_FIELD) {
+        return forge.tagProblem($tag);
+    }
     def urlProblem as string init forge.repositoryProblem($repository);
     if (not ($urlProblem == "")) {
         return $urlProblem;
@@ -1139,9 +1286,16 @@ func publishRequestProblem(repository as string, tag as string) {
 # is. Every name is asked for, since two at once are refused rather than one
 # silently preferred. None, or several, throws kind "manifest", which the
 # handler answers with 400; a forge that fails throws its own kind (503).
-func manifestAt(fc as forge.Config, repository as string, tag as string, commit as string) {
+func manifestAt(
+    ctx as web.Context,
+    deadline as int,
+    fc as forge.Config,
+    repository as string,
+    tag as string,
+    commit as string) {
     def found as map of string to string init {};
     for (def name in manifest.FILENAMES) {
+        checkDeadline($ctx, $deadline);
         try {
             $found[$name] = $theForge.readFile($fc, $repository, $commit, $name);
         } catch (err) {
@@ -1183,8 +1337,15 @@ func sourceFailure(ctx as web.Context, e as forge.ForgeError, repository as stri
         webapi.fail($ctx, $out.status, $out.why);
         return;
     }
+    # A forge that failed without saying how long to wait: the client may retry.
+    if ($out.status == 503) {
+        web.setHeader($ctx, "Retry-After", convert.toString(UPSTREAM_RETRY_SECONDS));
+    }
     refusePublishWith($ctx, $out.status, $out.why, $out.reason);
 }
+
+# The `Retry-After` of a 503 for a forge that failed and named no wait.
+def const UPSTREAM_RETRY_SECONDS as int init 30;
 
 # refusePublish answers a publish that ends before `publishview` judges it, and
 # records why in the audit log first: the log is the operator's only record
@@ -1228,6 +1389,35 @@ func refusedRequest(ctx as web.Context, repository as string, tag as string) {
     return true;
 }
 
+# How long one client's refused publish attempts log at their own level after
+# the first: the rest of the window logs at debug, so a flood of refused
+# attempts does not grow the log (H4); a 429 is the throttle's, at debug too.
+def const QUIET_LOG_SECONDS as int init 60;
+
+# refuseEarly answers a publish refused before any forge call (a body that is
+# not JSON, a credential that is missing, invalid, or authorises nothing). It
+# counts against the client address's publish budget first, so a flood of
+# them is answered `429`; the first refusal per address in `QUIET_LOG_SECONDS`
+# is logged at its level, later ones at debug.
+func refuseEarly(ctx as web.Context, status as int, why as string) {
+    if (publishThrottled($ctx, clientKey($ctx))) {
+        notePublish($ctx, PUBLISH_QUIET_KEY, "1");
+        return;
+    }
+    def ev as audit.Event init audit.publishRefused($why, $status);
+    if (not kv.add($outboundCalls, "early refusal " + clientKey($ctx), "1", QUIET_LOG_SECONDS)) {
+        notePublish($ctx, PUBLISH_QUIET_KEY, "1");
+        $ev.level = audit.DEBUG;
+    }
+    audit.write(sinkOf($ctx), $ev);
+    notePublish($ctx, PUBLISH_STATUS_KEY, convert.toString($status));
+    if ($status == 401) {
+        webapi.unauthorized($ctx, $why);
+        return;
+    }
+    webapi.fail($ctx, $status, $why);
+}
+
 # answeredByTimeout reports whether the respond timeout already answered `503`
 # while the forge was asked; the publish is then dropped rather than recorded.
 # The request is closed by then, so its sink and id come from the trace.
@@ -1241,12 +1431,46 @@ func answeredByTimeout(ctx as web.Context, trace as outbound.Trace) {
     return true;
 }
 
+# The share of the respond timeout a publish's forge calls may take, in
+# percent: past it no further call is made (`checkDeadline`), so the last one,
+# bounded by the forge's own call timeout (10 s), ends before the respond
+# timeout answers 503 for it. 120 s gives 90 s.
+def const PUBLISH_DEADLINE_PERCENT as int init 75;
+
+# publishDeadline is when a publish starting now must stop calling the forge,
+# in Unix milliseconds.
+func publishDeadline() {
+    return time.unixMilliseconds(time.now()) +
+        $cfg.respondTimeoutSeconds * 10 * PUBLISH_DEADLINE_PERCENT;
+}
+
+# checkDeadline throws before a forge call that should not be made: the client
+# was already answered (the respond timeout's 503; kind "closed"), or the
+# publish is past its deadline (kind "timeout", answered 503). A slow forge
+# otherwise kept the publish calling it for minutes after the client gave up.
+func checkDeadline(ctx as web.Context, deadline as int) {
+    if (not web.isOpen($ctx)) {
+        throw Error{
+            kind: "closed",
+            message: "the respond timeout answered the client while the forge was asked"
+        };
+    }
+    if (time.unixMilliseconds(time.now()) > $deadline) {
+        throw Error{
+            kind: "timeout",
+            message: "the forge took too long to answer; nothing was published, try again"
+        };
+    }
+}
+
 # What `publishSummary` reads back at the end of a publish: the status it was
 # answered with and the deck its manifest named. They are kept in the shared
 # `kv` store under the request id, not as request values: an interpreter older
 # than jennifer main refuses `httpd.requestValue` once the request is answered.
 def const PUBLISH_STATUS_KEY as string init "status";
 def const PUBLISH_DECK_KEY as string init "deck";
+# Set when the attempt's summary logs at debug (`refuseEarly`).
+def const PUBLISH_QUIET_KEY as string init "quiet";
 def const NOTE_TTL_SECONDS as int init 600;
 
 func noteKey(requestId as string, key as string) {
@@ -1256,7 +1480,7 @@ func noteKey(requestId as string, key as string) {
 # notePublish records one fact about the publish in progress, before the
 # request is answered.
 func notePublish(ctx as web.Context, key as string, value as string) {
-    kv.set($outboundCalls, noteKey(requestIdOf($ctx), $key), $value, NOTE_TTL_SECONDS);
+    kv.set($outboundCalls, noteKey(requestKeyOf($ctx), $key), $value, NOTE_TTL_SECONDS);
 }
 
 # notedOf reads a fact back, and forgets it.
@@ -1289,24 +1513,34 @@ func publishSummary(
             $outcome = "published";
         }
     }
-    audit.write(
-        $trace.sink,
-        audit.publishAttempt(
-            notedOf($trace.requestId, PUBLISH_DECK_KEY),
-            $tag,
-            $repository,
-            $outcome,
-            $status,
-            time.unixMilliseconds(time.now()) - $startedMs,
-            outbound.calls($trace)));
+    def ev as audit.Event init audit.publishAttempt(
+        notedOf($trace.requestId, PUBLISH_DECK_KEY),
+        $tag,
+        $repository,
+        $outcome,
+        $status,
+        time.unixMilliseconds(time.now()) - $startedMs,
+        outbound.calls($trace));
+    if (notedOf($trace.requestId, PUBLISH_QUIET_KEY) == "1") {
+        $ev.level = audit.DEBUG;
+    }
+    audit.write($trace.sink, $ev);
     outbound.forget($trace);
 }
 
-# sourceFrom makes every forge call of a publish and assembles the result for
+# sourceFrom makes the content reads of a publish and assembles the result for
 # publishview: resolve the tag to a commit, read its manifest at that commit, and
-# look up the repository. The manifest never comes from the request body
-# (specification 7), so the scope check is made against the repository content.
-func sourceFrom(fc as forge.Config, repository as string, tag as string) {
+# look up the repository (unless `known` already holds it). The manifest never
+# comes from the request body (specification 7), so the scope check is made
+# against the repository content. Called only once the caller may read the
+# repository (`apiPublish`), so no refusal describes one it may not.
+func sourceFrom(
+    ctx as web.Context,
+    deadline as int,
+    fc as forge.Config,
+    repository as string,
+    tag as string,
+    known as forge.Repo) {
     def commit as string init $theForge.resolveTag($fc, $repository, $tag);
     # The commit goes into every read URL below, so anything but a full SHA stops
     # here, for `checkSource` to refuse as a 400.
@@ -1329,26 +1563,35 @@ func sourceFrom(fc as forge.Config, repository as string, tag as string) {
     # Commit shadowing, for `checkSource` to judge: forges resolve `?ref=` as a
     # name before an object, so a ref named `<commit>` would answer the reads
     # below. `refExists` throws when the forge will not say, which becomes a 503.
+    checkDeadline($ctx, $deadline);
     def shadowed as bool init $theForge.refExists($fc, $repository, $commit);
-    def mf as publishview.ManifestFile init manifestAt($fc, $repository, $tag, $commit);
-    def r as forge.Repo init $theForge.repo($fc, $repository);
-    # The README is optional and read at the same commit as the manifest.
-    def readme as string init "";
-    try {
-        $readme = $theForge.readFile($fc, $repository, $commit, "README.md");
-    } catch (err) {
-        $readme = "";
+    checkDeadline($ctx, $deadline);
+    def mf as publishview.ManifestFile init manifestAt(
+        $ctx,
+        $deadline,
+        $fc,
+        $repository,
+        $tag,
+        $commit);
+    def r as forge.Repo init $known;
+    if ($r.id == "") {
+        checkDeadline($ctx, $deadline);
+        $r = $theForge.repo($fc, $repository);
     }
+    checkDeadline($ctx, $deadline);
+    def readme as string init readmeAt($fc, $repository, $tag, $commit);
     # Whether the entry module the manifest's name implies (6.1) exists. An
     # unparsable manifest names none; the publish reports its parse error.
     def entry as string init publishview.entryPathFor($mf.name, $mf.text);
     def entryPresent as bool init false;
     if (not ($entry == "")) {
+        checkDeadline($ctx, $deadline);
         $entryPresent = $theForge.fileExists($fc, $repository, $commit, $entry);
     }
     # Asked again after the reads, to catch a shadowing ref created meanwhile.
     # A shadow at either end refuses.
     if (not $shadowed) {
+        checkDeadline($ctx, $deadline);
         $shadowed = $theForge.refExists($fc, $repository, $commit);
     }
     return publishview.Source{
@@ -1367,39 +1610,54 @@ func sourceFrom(fc as forge.Config, repository as string, tag as string) {
     };
 }
 
+# readmeAt reads the optional README at the manifest's commit. None is "";
+# one past `publishview.MAX_README_BYTES` (or past the forge read cap) throws
+# kind "limit", which the publish refuses with 400 rather than storing a part
+# (H2); a forge that failed throws its own kind (503).
+func readmeAt(fc as forge.Config, repository as string, tag as string, commit as string) {
+    def text as string init "";
+    try {
+        $text = $theForge.readFile($fc, $repository, $commit, "README.md");
+    } catch (err) {
+        if ($err.kind == forge.ABSENT) {
+            return "";
+        }
+        if (not ($err.kind == "limit")) {
+            throw $err;
+        }
+        throw Error{kind: "limit", message: publishview.readmeTooLarge($tag)};
+    }
+    def problem as string init publishview.readmeProblem($tag, $text);
+    if (not ($problem == "")) {
+        throw Error{kind: "limit", message: $problem};
+    }
+    return $text;
+}
+
 # authorityFor asks the forge whether the account behind a publish may push to
-# its repository (7.1 route A): the caller for a bearer token, `ciPrincipal` for
-# a CI token. Not asked for trusted publishing, whose token proves the
-# repository. A check that cannot be made is `unknown`, which publishview
-# refuses; it throws only for a forge that is rate-limiting the registry
-# (a `forge.ForgeError` with `retryAfter`), which the publish answers with 503.
+# its repository (7.1 route A): the caller for a bearer token,
+# `publishview.ciPrincipalOf` for a CI token. Asked before any content is read,
+# so a refusal describes nothing the caller may not see. Not asked for trusted
+# publishing, whose token proves the repository. A forge that answered without
+# a role, or a caller it cannot be asked about, is `unknown`, which is refused
+# (403). A forge that could not be asked (unreachable, timed out, a 5xx, or
+# rate-limiting the registry) throws, and the publish answers 503 (5.7): the
+# forge has not said no (`publishview.sourceRefusal`).
 func authorityFor(
     fc as forge.Config,
     mode as string,
     db as flatdb.DB,
     who as identity.Subject,
     ciRec as citoken.Token,
-    src as publishview.Source) {
+    repository as string) {
     if ($mode == "trusted") {
         return forge.unknown("not asked: trusted publishing proves the repository");
     }
     def principal as identity.Subject init $who;
     if ($mode == "ci") {
-        $principal = publishview.ciPrincipal(
-            $db,
-            $ciRec,
-            publishview.deckNameOf($src.manifestName, $src.manifestText));
+        $principal = publishview.ciPrincipalOf($db, $ciRec);
     }
-    try {
-        return askForge($fc, $db, $principal, $src.repository);
-    } catch (err) {
-        # A rate limit says nothing about access: the publish answers 503 with
-        # the forge's wait rather than refusing it as unverified.
-        if ($err.kind == "forge" and $err.retryAfter > 0) {
-            throw $err;
-        }
-        return forge.unknown("the forge could not be asked: " + $err.message);
-    }
+    return askForge($fc, $db, $principal, $repository);
 }
 
 # askForge asks with the configured credential: the account's own sealed
@@ -1456,7 +1714,8 @@ func callerOf(ctx as web.Context) {
         id: "",
         login: "",
         orgs: {},
-        orgsCheckedAt: ""
+        orgsCheckedAt: "",
+        orgAdmins: []
     };
     try {
         # Converts the token's `token.Identity` to an `identity.Subject`. The
@@ -1469,7 +1728,8 @@ func callerOf(ctx as web.Context) {
             id: $held.subject,
             login: $held.login,
             orgs: $held.orgs,
-            orgsCheckedAt: convert.toString($held.orgsCheckedAt)
+            orgsCheckedAt: convert.toString($held.orgsCheckedAt),
+            orgAdmins: $held.orgAdmins
         };
     } catch (err) {
         return $nobody;
@@ -1519,104 +1779,34 @@ func identityTokenOf(body as json.Value, presented as string) {
  */
 func apiPublish(ctx as web.Context) {
     def body as json.Value;
+    def parsedBody as bool init true;
     try {
         $body = json.decode(requestText($ctx));
     } catch (err) {
-        refusePublish($ctx, 400, "the request body is not JSON");
-        return;
+        $parsedBody = false;
+        $body = json.map();
     }
+    # Logged cut (`audit.MAX_FIELD_TEXT`); a longer field is refused below.
     def repository as string init fieldOf($body, "/repository");
     def tag as string init fieldOf($body, "/tag");
     # Arguments are evaluated here, so the duration counts from the body read.
     defer publishSummary(traceOf($ctx), $tag, $repository, time.unixMilliseconds(time.now()));
-    def db as flatdb.DB init sharedStore();
-
-    # The credential is checked from local state before any forge call, so an
-    # unauthenticated caller cannot make the registry fetch a URL of its choosing.
-    def mode as string init "token";
-    def claims as trustpub.Claims;
-    def ciRec as citoken.Token;
-    def who as identity.Subject;
-
-    def presented as string init web.bearerToken($ctx);
-    def identityToken as string init identityTokenOf($body, $presented);
-    if (not ($identityToken == "")) {
-        $mode = "trusted";
-        if (not $tpOn) {
-            refusePublish($ctx, 501, "this registry does not accept trusted publishing");
-            return;
-        }
-        try {
-            $claims = trustpub.verified($identityToken, $tpKeys, $tpProvider);
-        } catch (err) {
-            refusePublish($ctx, 401, "the identity token did not verify: " + $err.message);
-            return;
-        }
-    } else {
-        # A CI token (8.10) is told apart from a bearer token by its prefix.
-        if (citoken.looksLikeToken($presented)) {
-            $mode = "ci";
-            $ciRec = store.getCiToken($db, token.fingerprint($presented));
-            if ($ciRec.fingerprint == "") {
-                refusePublish($ctx, 401, "no such CI token");
-                return;
-            }
-        } else {
-            if (not $authOn) {
-                refusePublish(
-                    $ctx,
-                    501,
-                    "this registry accepts no logins, so it accepts no writes");
-                return;
-            }
-            $who = callerOf($ctx);
-            if ($who.id == "") {
-                refusePublish($ctx, 401, "a bearer token is required to publish");
-                return;
-            }
-        }
+    if (not $parsedBody) {
+        refuseEarly($ctx, 400, "the request body is not JSON");
+        return;
     }
-
-    if (writeThrottled($ctx, publishBudgetKey($ctx, $mode, $who, $ciRec)) or
+    def db as flatdb.DB init sharedStore();
+    def caller as Caller init publishCaller($ctx, $body, $db, $tag);
+    if (not $caller.ok) {
+        return;
+    }
+    if (publishThrottled($ctx, publishBudgetKey($caller)) or
         refusedRequest($ctx, $repository, $tag)) {
         return;
     }
-
     def fc as forge.Config init forgeFor($ctx);
-    def src as publishview.Source;
-    try {
-        $src = sourceFrom($fc, $repository, $tag);
-        notePublish(
-            $ctx,
-            PUBLISH_DECK_KEY,
-            publishview.deckNameOf($src.manifestName, $src.manifestText));
-        # Source authority (7.1 route A) is asked before the lock; publishview
-        # judges the answer under it. It throws only for a rate limit.
-        $src.authority = authorityFor($fc, $mode, $db, $who, $ciRec, $src);
-    } catch (err) {
-        # A network failure reaching the forge is a net.NetError (jennifer
-        # M28.65), a struct; so is every `absent` or "forge" error
-        # (`forge.ForgeError`), whose other fields are read only once the kind
-        # says it is one. Anything else is passed on by kind and message.
-        def e as forge.ForgeError init forge.ForgeError{
-            kind: $err.kind,
-            message: $err.message,
-            status: 0,
-            retryAfter: 0,
-            credential: "",
-            said: ""
-        };
-        if ($err.kind == forge.ABSENT or $err.kind == "forge") {
-            $e = forge.ForgeError{
-                kind: $err.kind,
-                message: $err.message,
-                status: $err.status,
-                retryAfter: $err.retryAfter,
-                credential: $err.credential,
-                said: $err.said
-            };
-        }
-        sourceFailure($ctx, $e, $repository, $tag);
+    def got as SourceRead init publishSource($ctx, $fc, $db, $caller, $repository, $tag);
+    if (not $got.ok) {
         return;
     }
     # The lock is taken after the forge calls, so a slow forge cannot serialise
@@ -1628,32 +1818,201 @@ func apiPublish(ctx as web.Context) {
     defer store.unlock($held);
     # Re-read under the lock: the copy above may be stale.
     $db = store.open($dbPath);
-
-    def now as string init convert.toString(token.now());
-    match ($mode) {
+    def stamp as string init convert.toString(token.now());
+    def src as publishview.Source init $got.src;
+    match ($caller.mode) {
         when "trusted" {
             answerPublish(
                 $ctx,
-                publishview.byTrustedPublisher($db, $claims, $tpAudience, $tpIssuer, $src, $now));
+                publishview.byTrustedPublisher(
+                    $db,
+                    $caller.claims,
+                    $tpAudience,
+                    $tpIssuer,
+                    $src,
+                    $stamp));
         }
-        when "ci" { answerPublish($ctx, publishview.byCiToken($db, $ciRec, $src, $now)); }
-        when "token" { answerPublish($ctx, publishview.byToken($db, $who, $src, $now)); }
+        when "ci" { answerPublish($ctx, publishview.byCiToken($db, $caller.ci, $src, $stamp)); }
+        when "token" { answerPublish($ctx, publishview.byToken($db, $caller.who, $src, $stamp)); }
     }
 }
 
-# publishBudgetKey is what a publish counts against: the subject or the CI
-# token, once known; the client address for trusted publishing, whose caller is
-# a workflow.
-func publishBudgetKey(
-    ctx as web.Context,
+/**
+ * Who a publish is from, as far as local state can tell (`publishCaller`).
+ * @field ok {bool} false when the publish was refused (already answered)
+ * @field mode {string} "token" (bearer), "ci" (CI token) or "trusted"
+ * @field claims {trustpub.Claims} the identity token's claims (trusted)
+ * @field ci {citoken.Token} the CI token's record (ci)
+ * @field who {identity.Subject} the bearer token's account (token)
+ */
+def struct Caller {
+    ok as bool,
     mode as string,
-    who as identity.Subject,
-    ciRec as citoken.Token) {
-    match ($mode) {
-        when "token" { return "subject " + $who.id; }
-        when "ci" { return "ci " + $ciRec.fingerprint; }
+    claims as trustpub.Claims,
+    ci as citoken.Token,
+    who as identity.Subject
+};
+
+# publishCaller identifies a publish's caller and makes every check on it that
+# needs no forge call (section 7, step 1; `publishview.bearerPrecheck`,
+# `ciPrecheck`, `trustedPrecheck`), so a caller that may publish nothing spends
+# none of the registry's forge budget and learns nothing about a repository.
+# Each refusal is answered here through `refuseEarly`, which counts it against
+# the client address.
+func publishCaller(ctx as web.Context, body as json.Value, db as flatdb.DB, tag as string) {
+    def out as Caller;
+    $out.ok = false;
+    $out.mode = "token";
+    def now as int init token.now();
+    def presented as string init web.bearerToken($ctx);
+    def identityToken as string init identityTokenOf($body, $presented);
+    def early as publishview.Precheck init publishview.Precheck{status: 0, why: ""};
+    if (not ($identityToken == "")) {
+        $out.mode = "trusted";
+        if (not $tpOn) {
+            refuseEarly($ctx, 501, "this registry does not accept trusted publishing");
+            return $out;
+        }
+        try {
+            $out.claims = trustpub.verified($identityToken, $tpKeys, $tpProvider);
+        } catch (err) {
+            refuseEarly($ctx, 401, "the identity token did not verify: " + $err.message);
+            return $out;
+        }
+        $early = publishview.trustedPrecheck($db, $out.claims, $tpAudience, $tpIssuer, $tag, $now);
+    } elseif (citoken.looksLikeToken($presented)) {
+        # A CI token (8.10) is told apart from a bearer token by its prefix.
+        $out.mode = "ci";
+        $out.ci = store.getCiToken($db, token.fingerprint($presented));
+        if ($out.ci.fingerprint == "") {
+            refuseEarly($ctx, 401, "no such CI token");
+            return $out;
+        }
+        $early = publishview.ciPrecheck($db, $out.ci, $now);
+    } else {
+        if (not $authOn) {
+            refuseEarly($ctx, 501, "this registry accepts no logins, so it accepts no writes");
+            return $out;
+        }
+        $out.who = callerOf($ctx);
+        if ($out.who.id == "") {
+            refuseEarly($ctx, 401, "a bearer token is required to publish");
+            return $out;
+        }
+        $early = publishview.bearerPrecheck($db, $out.who);
     }
-    return clientKey($ctx);
+    if (not ($early.status == 0)) {
+        refuseEarly($ctx, $early.status, $early.why);
+        return $out;
+    }
+    $out.ok = true;
+    return $out;
+}
+
+/**
+ * What the forge produced for a publish (`publishSource`).
+ * @field ok {bool} false when the publish was refused (already answered)
+ * @field src {publishview.Source} the source, when `ok`
+ */
+def struct SourceRead {
+    ok as bool,
+    src as publishview.Source
+};
+
+# publishSource makes the forge calls of a publish: first the caller's right to
+# the repository (7.1: push access for a bearer or CI token; for trusted
+# publishing, that it is the repository the token was issued for), then its
+# content (`sourceFrom`). A refusal or a forge failure is answered here.
+func publishSource(
+    ctx as web.Context,
+    fc as forge.Config,
+    db as flatdb.DB,
+    caller as Caller,
+    repository as string,
+    tag as string) {
+    def out as SourceRead;
+    $out.ok = false;
+    def deadline as int init publishDeadline();
+    try {
+        def known as forge.Repo init forge.Repo{id: "", ownerId: "", owner: "", name: ""};
+        def authority as forge.Permission init authorityFor(
+            $fc,
+            $caller.mode,
+            $db,
+            $caller.who,
+            $caller.ci,
+            $repository);
+        if ($caller.mode == "trusted") {
+            checkDeadline($ctx, $deadline);
+            $known = $theForge.repo($fc, $repository);
+            if (not ($known.id == $caller.claims.repositoryId)) {
+                refusePublish(
+                    $ctx,
+                    403,
+                    "the token is for repository " + $caller.claims.repositoryId +
+                        " but the source is repository " + $known.id);
+                return $out;
+            }
+        } else {
+            def denied as string init publishview.authorityProblem($repository, $authority);
+            if (not ($denied == "")) {
+                refusePublish($ctx, 403, $denied);
+                return $out;
+            }
+        }
+        checkDeadline($ctx, $deadline);
+        $out.src = sourceFrom($ctx, $deadline, $fc, $repository, $tag, $known);
+        $out.src.authority = $authority;
+        notePublish(
+            $ctx,
+            PUBLISH_DECK_KEY,
+            publishview.deckNameOf($out.src.manifestName, $out.src.manifestText));
+    } catch (err) {
+        # Answered already by the respond timeout: logged, nothing more sent.
+        if (answeredByTimeout($ctx, $fc.trace)) {
+            return $out;
+        }
+        # A network failure reaching the forge is a net.NetError (jennifer
+        # M28.65), a struct; so is every `absent` or "forge" error
+        # (`forge.ForgeError`), whose other fields are read only once the kind
+        # says it is one. Anything else is passed on by kind and message.
+        def e as forge.ForgeError init forge.ForgeError{
+            kind: $err.kind,
+            message: $err.message,
+            status: 0,
+            retryAfter: 0,
+            credential: "",
+            said: "",
+            step: ""
+        };
+        if ($err.kind == forge.ABSENT or $err.kind == "forge") {
+            $e = forge.ForgeError{
+                kind: $err.kind,
+                message: $err.message,
+                status: $err.status,
+                retryAfter: $err.retryAfter,
+                credential: $err.credential,
+                said: $err.said,
+                step: $err.step
+            };
+        }
+        sourceFailure($ctx, $e, $repository, $tag);
+        return $out;
+    }
+    $out.ok = true;
+    return $out;
+}
+
+# publishBudgetKey is what an authorised publish counts against
+# (`publishRateLimit`): the subject, the CI token, or, for trusted publishing,
+# the repository id the token was issued for, never the address a workflow
+# runs from.
+func publishBudgetKey(caller as Caller) {
+    match ($caller.mode) {
+        when "token" { return "subject " + $caller.who.id; }
+        when "ci" { return "ci " + $caller.ci.fingerprint; }
+    }
+    return "repository " + $caller.claims.provider + " " + $caller.claims.repositoryId;
 }
 
 # yankArgs reads the two fields both yank routes take.
@@ -1733,6 +2092,25 @@ func bodyField(ctx as web.Context, name as string) {
     return "";
 }
 
+# actionField is a body's `action` member for `scopeview.isAction`: "" when
+# absent (or the body is not JSON, which the other fields refuse), and a value
+# it refuses when present but not a string, so `"action": false` is not read
+# as absent and does not add.
+func actionField(ctx as web.Context) {
+    try {
+        def doc as json.Value init json.decode(requestText($ctx));
+        if (not json.has($doc, "/action")) {
+            return "";
+        }
+        if (json.typeOf($doc, "/action") == "string") {
+            return json.asString($doc, "/action");
+        }
+        return json.encode(json.get($doc, "/action"));
+    } catch (err) {
+        return "";
+    }
+}
+
 # bodyFields reads several string members of a JSON body in one decode. A
 # missing member, a non-string, or an unreadable body read as "".
 func bodyFields(ctx as web.Context, names as list of string) {
@@ -1780,8 +2158,8 @@ func apiClaim(ctx as web.Context) {
 }
 
 /**
- * POST /owners: add or remove a co-owner of a scope. `action` is "add" or
- * "remove"; anything else adds, the safer default.
+ * POST /owners: add or remove a co-owner of a scope. `action` is "add" (or
+ * absent) or "remove"; anything else is a 400.
  * @param ctx {web.Context} the request context
  */
 func apiOwners(ctx as web.Context) {
@@ -1802,7 +2180,7 @@ func apiOwners(ctx as web.Context) {
             $who,
             bodyField($ctx, "scope"),
             bodyField($ctx, "subject"),
-            not (bodyField($ctx, "action") == "remove"),
+            actionField($ctx),
             convert.toString(token.now())));
 }
 
@@ -1822,7 +2200,7 @@ func apiPublishers(ctx as web.Context) {
     }
     def fields as map of string to string init bodyFields(
         $ctx,
-        ["target", "action", "provider", "repositoryId", "repository", "workflow", "refs"]);
+        ["target", "provider", "repositoryId", "repository", "workflow", "refs"]);
     def held as store.Lock init lockedStore();
     defer store.unlock($held);
     answerScope(
@@ -1832,7 +2210,7 @@ func apiPublishers(ctx as web.Context) {
             $who,
             $fields["target"],
             $fields,
-            not ($fields["action"] == "remove"),
+            actionField($ctx),
             convert.toString(token.now())));
 }
 
@@ -1856,11 +2234,15 @@ func apiHealth(ctx as web.Context) {
 }
 
 /**
- * GET /decks: every deck name in the registry.
+ * GET /decks: every deck name in the registry, sorted by name.
  * @param ctx {web.Context} the request context
  */
 func apiListDecks(ctx as web.Context) {
-    def reply as view.Reply init view.listDecksFrom(sharedIndex(), pageOf($ctx));
+    def at as int init pageOf($ctx);
+    if (badPage($ctx, $at)) {
+        return;
+    }
+    def reply as view.Reply init view.listDeckNames(sharedNames(), $at);
     webapi.sendJson($ctx, $reply.status, $reply.body);
 }
 
@@ -1888,7 +2270,7 @@ func apiGetDeck(ctx as web.Context) {
 func apiGetDeckByQuery(ctx as web.Context) {
     def db as flatdb.DB init sharedStore();
     def name as string init web.query($ctx, "name");
-    def reply as view.Reply init view.getDeck($db, $name);
+    def reply as view.Reply init view.lookupDeck($db, $name);
     if ($reply.status == 200) {
         # Counted only on a hit, so guessed names cannot create counts.
         countLookup($name);
@@ -2015,15 +2397,14 @@ func apiGuard(ctx as web.Context) {
     return webapi.guard($api, $ctx);
 }
 
-# forwardedFor reads the header the deployment configured as carrying the client
-# address, or "" when none is configured or the connection did not come from a
-# proxy: only a loopback or private peer can be one, and a public peer sending
-# the header is a client naming its own address (`throttle.isTrustedPeer`).
-func forwardedFor(ctx as web.Context) {
-    if ($cfg.clientIpHeader == "" or not throttle.isTrustedPeer(web.remoteAddr($ctx))) {
-        return "";
+# clientOf is who a request is from (`throttle.clientAddress`): the configured
+# header's address when a trusted proxy sent it, else the connection's peer.
+func clientOf(ctx as web.Context) {
+    def header as string init "";
+    if (not ($cfg.clientIpHeader == "")) {
+        $header = web.header($ctx, $cfg.clientIpHeader);
     }
-    return web.header($ctx, $cfg.clientIpHeader);
+    return throttle.clientAddress($header, web.remoteAddr($ctx), $trustedProxies);
 }
 
 /**
@@ -2038,25 +2419,46 @@ func forwardedFor(ctx as web.Context) {
  * @return {bool} always true; observing a request never refuses it
  */
 func accessLog(ctx as web.Context) {
-    def id as string init audit.requestIdOf(
-        web.header($ctx, "CF-Ray"),
-        encoding.toText("hex", crypto.randBytes(8)));
+    # The key is the registry's own, always fresh, so two requests never share
+    # the publish notes and outbound counts kept under it (`requestKeyOf`).
+    def key as string init encoding.toText("hex", crypto.randBytes(8));
+    # `CF-Ray` is Cloudflare's only from a trusted proxy; from anyone else it is
+    # a client choosing its own log id.
+    def ray as string init "";
+    if (throttle.isTrustedPeer(web.remoteAddr($ctx), $trustedProxies)) {
+        $ray = web.header($ctx, "CF-Ray");
+    }
+    def id as string init audit.requestIdOf($ray, $key);
     httpd.setRequestValue($ctx.req, REQUEST_ID_KEY, $id);
+    httpd.setRequestValue($ctx.req, REQUEST_KEY_KEY, $key);
     web.setHeader($ctx, "X-Request-Id", $id);
-    def ev as audit.Event init audit.requestSeen(
-        web.method($ctx),
-        web.path($ctx),
-        audit.clientOf(forwardedFor($ctx), web.remoteAddr($ctx)));
+    def client as throttle.Client init clientOf($ctx);
+    def ev as audit.Event init audit.requestSeen(web.method($ctx), web.path($ctx), $client.address);
     if ($logRequests) {
         # Promoted from debug, so the access log does not need debug logging.
         $ev.level = audit.INFO;
     }
     audit.write(sinkOf($ctx), $ev);
+    if (not ($client.ignored == "")) {
+        audit.write(
+            sinkOf($ctx),
+            audit.event(
+                "debug",
+                "client address header ignored",
+                {
+                    "header": $cfg.clientIpHeader,
+                    "value": $client.ignored,
+                    "peer": web.remoteAddr($ctx)
+                }));
+    }
     return true;
 }
 
-# Where a request's id is kept between the access log and the handler.
+# Where a request's id (logged, sent as `X-Request-Id`) and its key (the
+# registry's own, for state kept per request) are kept between the access log
+# and the handler.
 def const REQUEST_ID_KEY as string init "registry.requestId";
+def const REQUEST_KEY_KEY as string init "registry.requestKey";
 
 # sinkOf is the log sink for one request: the shared one, stamping each event
 # with the request's id.
@@ -2075,10 +2477,20 @@ func requestIdOf(ctx as web.Context) {
     }
 }
 
+# requestKeyOf is the key `accessLog` gave the request, or "" once the request
+# is answered (as `requestIdOf`).
+func requestKeyOf(ctx as web.Context) {
+    try {
+        return httpd.requestValue($ctx.req, REQUEST_KEY_KEY);
+    } catch (err) {
+        return "";
+    }
+}
+
 # traceOf counts and logs the forge and identity calls one request makes
-# (`outbound`), under its id.
+# (`outbound`), counted under its key and logged under its id.
 func traceOf(ctx as web.Context) {
-    return outbound.traced(sinkOf($ctx), requestIdOf($ctx), $outboundCalls);
+    return outbound.traced(sinkOf($ctx), requestKeyOf($ctx), $outboundCalls);
 }
 
 # forgeFor is the forge configuration for one request, its calls traced.
@@ -2104,13 +2516,13 @@ func notModified(ctx as web.Context) {
     if (not view.isConditional(web.method($ctx), web.path($ctx))) {
         return true;
     }
-    def st as fs.Stat;
+    def version as string init "";
     try {
-        $st = fs.stat($dbPath);
+        $version = fileVersion();
     } catch (err) {
         return true;
     }
-    if (web.etag($ctx, view.cacheTag($st.size, $st.mtimeNanos, token.now(), webapi.wants($ctx)))) {
+    if (web.etag($ctx, view.cacheTag($version, token.now(), webapi.wants($ctx)))) {
         return false;
     }
     return true;
