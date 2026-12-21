@@ -139,7 +139,10 @@ ids, and those bindings do not change when names do.
 ### 2.3 Versions
 
 A version is a **Semantic Versioning 2.0.0** string: `major.minor.patch` with
-optional `-prerelease` and `+build`. The registry **MUST** reject anything else.
+optional `-prerelease` and `+build`. The registry **MUST** reject anything else,
+surrounding whitespace included: `" 1.0.0"` and `"1.0.0\n"` are refused, not
+trimmed. So are a deck name, a constraint and an engine range in a manifest
+with leading or trailing whitespace.
 
 **No leading `v`.** `1.2.3` is a version; `v1.2.3` is not, and a registry
 **MUST** reject it rather than stripping the prefix. SemVer 2.0.0 already
@@ -434,7 +437,7 @@ This path never changes; it is the one thing a client may hard-code.
 | `auth.refreshUrl` | optional; where to exchange a refresh token (8.4) |
 | `auth.clientId` | present **only** when the client runs the flow against the provider itself: required for `authcode`, optional for `device` (8.4, 12.2) |
 | `auth.trustedPublishing` | optional; present when the registry accepts CI identity tokens (8.9) |
-| `auth.trustedPublishing.audience` | the `aud` a CI job **MUST** request; a registry rejects any other (8.9) |
+| `auth.trustedPublishing.audience` | the `aud` a CI job **MUST** request: the origin of `url` (8.9); a registry rejects any other |
 | `auth.trustedPublishing.providers` | the issuers accepted, e.g. `["github-actions"]` |
 | `auth.trustedPublishing.url` | where to present the token |
 
@@ -465,10 +468,12 @@ a public name are all legitimate ways to reach one registry. A client **MAY**
 say so once, since a misdirected client looks the same and only its user can
 tell the two apart.
 
-**A CI job cannot guess the audience.** A registry accepting 8.9 tokens **MUST**
-advertise `auth.trustedPublishing.audience`, because the job has to name it when
-minting the token and the registry rejects every other value. The audience is
-not confidential; it stops a token minted for one registry being replayed at
+**The audience is the registry's origin.** A registry accepting 8.9 tokens
+**MUST** advertise `url`, and **MUST** advertise as
+`auth.trustedPublishing.audience` the origin of that `url` (8.9, "The
+audience"), never a value of its own choosing. The job names it when minting the
+token, and the registry rejects every other value. The audience is not
+confidential; it stops a token minted for one registry being replayed at
 another.
 
 **The auth URLs are absolute paths, used verbatim.** They are the one exception
@@ -624,12 +629,17 @@ Response `200`:
 ```
 
 The deck record itself carries `name`, `description`, `versions`, and optionally
-`readme` (the `README.md` read at the newest published commit, Markdown source),
-`successor` (5.1.1), `movedTo` (5.1.2) and `movedFrom` (5.1.3).
+`successor` (5.1.1), `movedTo` (5.1.2) and `movedFrom` (5.1.3). It **SHOULD
+NOT** carry the README, which a website shows and a resolver never reads: a
+client reads the record on every resolution, and caps the reply's size (4 MiB
+for `jvc`). A registry **MUST** refuse a publish that would make the record
+larger than the client's cap (`400`, `reason: "limit"`; the reference
+implementation refuses past 4,032 KiB).
 
 - The `versions` object is keyed by version string.
 - An unknown deck is `404` with `{"error": "..."}`.
-- A missing `name` parameter is `400`.
+- A missing `name` parameter is `400`, and so is a `name` that is not a valid
+  scoped deck name (2.1), a bare name included: it is malformed, not a miss.
 - The response **SHOULD** include yanked versions, each flagged (section 9).
 
 #### 5.1.1 `successor`, and why it does not resolve
@@ -721,8 +731,9 @@ Additive like `movedTo`.
 { "decks": ["@acme/net", "@acme/routeros"], "page": 1, "pages": 1, "total": 2 }
 ```
 
-Every deck name, sorted. A large registry **SHOULD** paginate. When it does, it
-takes `?page=N` (1-based; absent or invalid reads as 1), and the reply carries
+Every deck name, sorted by the whole (folded) name. A large registry **SHOULD**
+paginate. When it does, it takes `?page=N` (1-based; absent reads as 1, and a
+value that is not a whole number from 1 up is `400`), and the reply carries
 `page`, `pages` and `total`; a page past the last has an empty `decks`. A client
 reads pages until `page` equals `pages`.
 
@@ -750,9 +761,10 @@ Response `200`:
 The response **MUST** carry the pin for its `kind`, so a client can fetch from
 this endpoint alone.
 
-Nothing satisfying is `404` with `{"found": false, "name": ..., "error": ...}`.
-A missing `name` is `400`. For a moved deck (5.1.2) either answer adds
-`movedTo`.
+`name` is the folded name (2.1) in either answer. Nothing satisfying is `404`
+with `{"found": false, "name": ..., "error": ...}`. A missing `name`, or one
+that is not a valid scoped deck name, is `400`. For a moved deck (5.1.2) either
+answer adds `movedTo`.
 
 ### 5.4 `GET /resolve-graph?roots=<json>` (optional)
 
@@ -782,7 +794,22 @@ Response `200`:
 ```
 
 An unsatisfiable graph is `200` with `{"ok": false, "error": "..."}` (the request
-was well-formed; the graph was not). Malformed `roots` is `400`.
+was well-formed; the graph was not). Malformed `roots` is `400`, including a
+root that is not a valid scoped deck name (a bare name is a bundled module or a
+local file, never a registry deck).
+
+A registry **SHOULD** bound the work one request causes, and answer a reached
+cap as an unsatisfiable graph with `reason: "limit"`, so a client tells the two
+apart without reading the message. It **MUST NOT** count a graph larger than a
+conforming client would: count the decks the chosen versions need (a deck the
+registry does not hold included), as a client counts the decks it fetches, not
+every deck some version mentions. The reference implementation's caps:
+
+| Cap | Value | Answer |
+| --- | ----- | ------ |
+| `MAX_GRAPH_ROOTS` | 64 roots | `400` |
+| `MAX_GRAPH_DECKS` | 256 decks the chosen versions need (`jvc`'s own cap) | `200`, `ok: false`, `reason: "limit"` |
+| `MAX_GRAPH_READ` | 1,024 decks read through every version, a bound on the work | `200`, `ok: false`, `reason: "limit"` |
 
 Resolution rules, if implemented: when several requirements constrain one deck,
 the chosen version **MUST** satisfy all of them simultaneously, and **MUST** be
@@ -794,8 +821,13 @@ in the result. A dependency cycle **MUST** terminate rather than recurse.
 Active decks whose name or description matches `q`, best first. A deck is
 **active** when it has not moved (5.1.2) and at least one of its versions is
 not yanked. `all=1` includes the inactive decks; any other value, or none,
-lists only the active ones. An **empty query with `all=1` returns every deck**,
-so this is also the machine-readable deck listing.
+lists only the active ones. An **empty query with `all=1` matches every deck**,
+so its pages are also the machine-readable deck listing.
+
+A registry **SHOULD** page the reply, since a query can match every deck (`@`
+does). When it does, it takes `?page=N` as `/decks` does (5.2), and the reply
+adds `page`, `pages` and `total`; `count` stays the number of matches on every
+page. The reference implementation pages at 100 results.
 
 Response `200`:
 
@@ -812,7 +844,10 @@ Response `200`:
       "live": true,
       "keywords": ["mikrotik", "net"]
     }
-  ]
+  ],
+  "page": 1,
+  "pages": 1,
+  "total": 1
 }
 ```
 
@@ -844,22 +879,29 @@ offered. Both are conveniences; neither is depended on.
 
 | Status | When |
 | ------ | ---- |
-| `400` | malformed or missing parameters, or a manifest that failed validation |
+| `400` | malformed or missing parameters, a manifest that failed validation, or a publish past a cap (`reason: "limit"`, section 11), a manifest past the decode caps included |
 | `401` | missing or invalid credentials on a write |
-| `403` | authenticated, but not permitted (wrong scope owner) |
+| `403` | authenticated, but not permitted (wrong scope owner, or the forge said the account may not push) |
 | `404` | no such deck or version |
-| `409` | the version already exists (section 7) |
+| `408` | the request body did not arrive in time |
+| `409` | the version already exists (section 7), a claimed scope is already held or reserved, or a co-owner or binding list is full (`reason: "limit"`) |
+| `413` | the request body is too large |
 | `429` | rate limited |
+| `431` | the request headers are too large |
 | `501` | the operation is not configured on this registry (e.g. a write when it accepts no logins) |
-| `503` | the identity provider or the forge failed or could not be reached, or the registry did not answer within its respond timeout |
+| `503` | the identity provider or the forge failed or could not be reached (the push-access check of 7.1 included), or the registry did not answer within its respond timeout |
 
 An upstream failure is `503`, not `502`: a CDN in front of the registry may
 replace an origin's `502` or `504` body with its own (Cloudflare does), which
-hides the reason from the developer; it passes a `503` through.
+hides the reason from the developer; it passes a `503` through. A forge that
+could not be asked has not refused: a push-access check that times out or
+meets a forge `5xx` is `503` (with `Retry-After`), never `403`.
 
 Every error body **SHOULD** be `{"error": "<human-readable message>"}`. The
 message is shown directly to a developer in a terminal, so write it for that
-reader.
+reader. A `408`, `413` or `431` may come from the HTTP server before the
+registry reads the request, with a `text/plain` body (the reference
+implementation's do), so a client cannot count on JSON for those three.
 
 ## 6. Delivery and integrity
 
@@ -1040,16 +1082,21 @@ what an impersonator would need.
 A refused claim **SHOULD** distinguish its cause by status: `400` for a name
 outside the grammar, `409` for one already held or reserved, `403` for a policy
 that declines. A blanket `403` would report a typo or a taken name as a
-credential problem.
+credential problem. The cause is a code the policy returns with its refusal,
+never read back from the message.
 
 A publish names a **repository and a tag**, not an uploaded file. The registry
 does the resolving:
 
 `POST /publish` **MUST**:
 
-1. authenticate the caller (section 8);
+1. authenticate the caller (section 8), and make every check that needs no
+   forge call before the first one (below);
 2. **resolve the tag to a commit SHA**, and record the SHA. The tag is retained
-   for display; the commit is the identity (6.2);
+   for display; the commit is the identity (6.2). A tag object is followed to
+   the commit it names, through at most 4 tag objects; a tag that ends at a
+   tree or a blob, or nests deeper, is `400`, and a tag object the forge does
+   not return is `503`: an object id that is not a commit is never recorded;
 3. read the deck's manifest **at that commit** (7.0) and take the deck name,
    version, `requires`, `engines`, and `capabilities` from it;
 4. verify the caller has **name authority** over the scope in *that* name, and
@@ -1062,16 +1109,33 @@ does the resolving:
 7. reject a version that already exists (`409`): **publishes are immutable**;
 8. verify the tree contains `src/` and `src/<deck>.j` (6.1).
 
+A `README.md` at the commit, if any, is recorded with the version and rendered
+on the deck's page. One larger than 64 KiB is refused with `400` (`reason:
+"limit"`), not cut; the page renders a README once per text, within a time
+bound, and shows a notice instead of one it cannot render in time.
+
 On point 3: metadata that can be asserted independently of the code will
 eventually disagree with it. Read it from the commit, never from the request
 body.
 
-**The order is normative.** The manifest is read *before* authorisation, because
-the name being authorised is the one in the manifest, not one the caller
-supplied. A caller cannot rename a deck at publish time, and cannot publish a
-repository into a scope its manifest does not name. Points 6 to 8 come after
-authorisation, so a caller without authority learns neither which versions exist
-nor what a repository holds. A manifest that yields no scoped name or no SemVer
+**The order is normative.** Before the first forge call a registry **MUST**
+refuse a caller that could publish nothing: a bearer caller that holds no scope
+(as owner, co-owner or organisation member), an expired CI token or one whose
+scope has no owner, and an identity token with another audience or issuer, with
+no binding for its repository id, or issued for another tag (8.9). Those
+refusals count against the client address's publish budget (section 11).
+Source authority (7.1) comes next, before the repository's content is read:
+push access for a bearer or CI token, and for an identity token that the
+repository is the one the token was issued for. So a refusal about a
+repository's content (no manifest, two, a README too large) only ever reaches a
+caller who may read it.
+
+The manifest is read *before* name authority, because the name being authorised
+is the one in the manifest, not one the caller supplied. A caller cannot rename
+a deck at publish time, and cannot publish a repository into a scope its
+manifest does not name. Points 6 to 8 come after authorisation, so a caller
+without authority learns neither which versions exist nor what a repository
+holds. A manifest that yields no scoped name or no SemVer
 version fails at point 3 with `400`, since point 4 needs the name. The detail of
 such a failure quotes the manifest, which the registry may have read with rights
 the caller lacks (7.2), so it **MUST NOT** be shown to a caller who is not
@@ -1097,6 +1161,15 @@ found: with two, which one counts would depend on the reader. A version written
 unquoted (`version: 1.2` in YAML) is a number, not a string, and is refused like
 any other wrong type. A YAML or TOML date has no JSON equivalent and is never
 read as text.
+
+A registry **MUST NOT** accept a manifest a conforming client cannot read. It
+decodes under the client's caps (`jvc`: 32 levels deep, 100,000 values), and a
+manifest past them is `400` with `reason: "limit"`, not "invalid". The deck's
+fields are read from `[package]` only; a manifest with any package field at
+the top level (`name`, `version`, `description`, `license`, `urls`, `authors`,
+`keywords`, `capabilities`, `bin`, `bin-dir`) is refused with `400`, the same
+set a conforming client refuses (`jvc` from 0.4.0), so the two never read a
+manifest differently.
 
 ### 7.1 Two authorisations, not one
 
@@ -1659,13 +1732,22 @@ the same trust an organisation already
 extends by granting repository write access, and it is why membership is read
 from the provider rather than kept as a list here.
 
+**Standing grants need an admin.** A trusted-publisher binding (8.9) is a write
+grant that outlives the login that made it, so a member who could register one
+would keep publishing after leaving, past the bound below. Registering or
+removing a binding under an organisation scope therefore **MUST** require
+admin rights in the organisation (`role: admin` on GitHub), read at login with
+the memberships and bounded in age the same way, or an operator. A provider
+that reports no role leaves binding changes to operators.
+
 #### When membership is read
 
 Memberships are not asked at write time: a registry may hold no provider
 credential then (8.5 recommends issuing its own token rather than using the
 provider's), and asking per write would make every publish depend on the
 provider. A registry **MUST** therefore read memberships during the exchange and
-carry them in its own token, and it **MUST** record when they were read.
+carry them in its own token, with the organisations the account administers,
+and it **MUST** record when they were read.
 
 Two rules bound it:
 
@@ -1750,9 +1832,18 @@ The binding **MUST** key on the **immutable repository id**, not the path, for
 the reason 8.1 gives about logins: a repository path can be renamed and the
 freed path re-registered by somebody else. The path is a display label.
 
-A deck's own binding takes precedence over its scope's. A scope binding covers
-every deck in the scope, including decks not yet published, so it is never
-pending (below).
+A registry **MUST** record with each binding who registered it (provider,
+subject id, login), in what role (`operator`, `owner`, `admin`), and when.
+Under an organisation scope only a binding an operator or an organisation admin
+registered authorises a publish (8.7); one with no recorded role, as a registry
+that recorded none before holds, authorises nothing there until it is
+registered again. An admin's binding stands after its creator stops being an
+admin; another admin or an operator removes it.
+
+A deck's own binding takes precedence over its scope's, except that under an
+organisation scope a deck binding without that standing never overrides the
+scope's. A scope binding covers every deck in the scope, including decks not
+yet published, so it is never pending (below).
 
 `refPattern` is a full ref under `refs/`: exact, or a prefix ending in a single
 `*`; a registry **SHOULD** refuse any other shape at registration, since a star
@@ -1778,22 +1869,54 @@ owner should register without a reason.
 ```
 
 `target` is a deck or a whole scope (`@acme`). `action: "remove"` removes the
-binding for `target`. Only the scope's owner may do either, or an active member
-of an organisation scope; a co-owner may not, for the reason 2.2 gives for the
-owners list: a binding is a standing write grant that would outlive the
-co-owner's removal. The reply is `200` with the binding, `400` for a malformed
-request, `403` for a caller without that authority, and `404` for an
-unregistered scope or removing an absent binding.
+binding for `target`; `action` absent or `"add"` registers it, and any other
+`action` is `400`. Only the scope's owner may do either, or an admin of the
+organisation behind an organisation scope (8.7); a co-owner or a plain member
+may not, for the reason 2.2 gives for the owners list: a binding is a standing
+write grant that would outlive their removal. The reply is `200` with the
+binding, `400` for a malformed request, `403` for a caller without that
+authority, `404` for an unregistered scope or removing an absent binding, and
+`409` with `reason: "limit"` when the scope holds the most bindings a registry
+allows (section 11).
+
+#### The audience
+
+A registry's trusted-publishing audience is the **origin** of its canonical
+`url` (4.1), serialised as RFC 6454 does:
+
+| Part | Rule |
+| ---- | ---- |
+| scheme | `https`, or `http`; lowercase |
+| host | lowercase; an IPv6 address keeps its brackets |
+| port | omitted when it is the scheme's default (443, 80), else decimal |
+| path, trailing slash | dropped |
+
+`https://Registry.Example:443/jvc` has the audience `https://registry.example`.
+A registry **MUST** advertise and verify exactly that value. A registry with no
+`url`, or a `url` with no origin (user info, a query, a fragment), **MUST NOT**
+accept 8.9 tokens.
+
+The rule lets a client check the audience before minting a token: it derives the
+origin from the registry URL it was configured with and refuses a discovery
+document advertising anything else (`specs-client.md` 5.5), so a registry, or
+whoever answers in its name, cannot obtain a token for another service. A
+registry reached by several names has one audience, its `url`'s; a client
+configured with another name accepts it only by an explicit per-environment
+setting.
 
 #### Verifying a token
 
 A registry **MUST**, in this order:
 
 1. fetch the issuer's JWKS from its OIDC discovery document, and **cache it**;
+   the issuer and the document's `jwks_uri` **MUST** be `https`, and an answer
+   other than `200` to either fetch is a failure, not a key set;
 2. verify the signature, `iss`, `exp`, `nbf`, and `iat`;
-3. verify `aud` **matches a value this registry chose and published**, and reject
-   a token minted for any other audience;
+3. verify that `aud` **is exactly this registry's audience**, the origin of its
+   `url` (above), and reject a token minted for any other audience;
 4. match the repository, workflow, and ref claims against a registered binding;
+   that a binding exists for the token's repository id, and that a tag run is
+   for the tag published, **MUST** be checked before any forge call (section 7);
 5. match the run to the release: where the token carries the commit the job ran
    at (`sha` on all three providers below), it **MUST** be the commit the
    published tag resolves to, and a token whose ref is a tag **MUST** be for the
@@ -1915,13 +2038,38 @@ surface that has to be defended. They are not user-facing.
 
 ## 11. Operational requirements
 
-- **Rate limit** writes per identity and reads per address; return `429`.
+- **Rate limit** writes per identity and reads per address; return `429`. A
+  publish, a dozen forge calls on the registry's own forge budget, has a budget
+  of its own: per subject, per CI token, and for trusted publishing per
+  repository id, never per address (a workflow's address is shared); a publish
+  refused before any forge call counts against the client address.
+- **Bound what callers can make the registry store.** Every cap is checked
+  before the write that would pass it and refused (`400`, or `409` for a full
+  list, with `reason: "limit"`), never applied by truncating. The reference
+  implementation's: 4096 versions per deck and 1000 decks per scope (a client
+  refuses a longer deck record), 32 co-owners per scope, 64 trusted-publisher
+  bindings per scope (expired pending ones are dropped first), 32 live refresh
+  tokens per account (a login evicts the oldest), 256 characters for a version,
+  a constraint, a repository URL, a tag, and a binding's `repository`,
+  `workflow` and `refs`, 64 KiB for a README, and 4,032 KiB for a deck record.
+- **Bound a publish in time.** It waits on a dozen forge calls; the reference
+  implementation makes none after 75% of its respond timeout, and none once
+  the timeout has answered the client, so a slow forge is not called for
+  minutes after the client gave up.
+- **Believe a client-address header only from a configured proxy.** Budgets
+  per address key on the connection's peer unless the peer is in an explicit
+  list of proxy ranges (empty by default; a loopback or private peer is not
+  trusted by itself), and a header value that is not an IP address is
+  ignored. The same holds for a CDN's request id (`CF-Ray`); nothing a request
+  keeps between its stages is keyed by an id the client can choose.
 - **Reads must stay available** independently of writes. A consumer running
   `install` during a publish outage should be unaffected.
 - **Immutable responses are cacheable.** Serve `/deck?name=` with a validator.
 - **Log publishes durably.** Who published what, when, from which identity. This
   is the audit trail for a supply-chain incident, and it cannot be reconstructed
-  later.
+  later. Bound what a refused request can write: every logged field is cut (300
+  characters in the reference implementation), and a client's publishes refused
+  before any forge call log at their level once per minute, then at debug.
 - **Treat every uploaded archive as hostile.** Bound its size, bound the
   decompressed size, and reject entries with absolute paths or `..` segments.
 
@@ -1984,7 +2132,7 @@ stored by the client**; it is exchanged for the registry's own credential (8.5).
 | Answers | Used for |
 | ------- | -------- |
 | does this forge handle this URL? | selecting among configured forges (12.4) |
-| resolve a tag to a commit SHA | 7, step 2 |
+| resolve a tag to a commit SHA, following tag objects | 7, step 2 |
 | read a file at a commit | reading the manifest, 7 step 3 |
 | may this caller push to this repository? | source authority, 7.1 |
 | a stable repository id and owner id | provenance, 6.4 |
@@ -2047,6 +2195,15 @@ username before asking about permissions, so a rename on either side does not
 break or redirect the mapping. A subject with no recorded mapping is
 unverifiable until it logs in again.
 
+The mapping trusts the provider's username as the account's. A generic OIDC
+provider asserts `preferred_username`, which OIDC does not promise is unique or
+fixed, and some providers let a user edit it: a user who renames themselves to
+another's username at login is linked to that person's forge account. The
+reference implementation therefore refuses to start with the `oidc` identity
+module and this mapping unless the operator sets `identity.trustUsernames`,
+stating that the provider's usernames are unique and cannot be changed by
+their users.
+
 ### 12.6 Policy is the third axis, and it is pure
 
 Identity and forge answer questions about the outside world. **Policy answers
@@ -2105,6 +2262,12 @@ Two notes on choosing:
   claiming exists to settle competition for names between strangers, and inside
   an organisation there are no strangers. `operator` gives a namespace that maps
   onto teams; `firstcome` gives no friction at all.
+- **`derived` needs usernames that name accounts.** The scope matches the
+  provider's username at the moment of the claim. With a generic OIDC provider
+  that is `preferred_username`, which a user may be able to edit to another's
+  name and so claim that person's scope. The reference implementation refuses
+  `derived` with the `oidc` identity module unless `identity.trustUsernames`
+  says the provider's usernames are unique and fixed per account (12.5).
 - **`firstcome` is hard to reverse.** A scope name then means only that somebody
   asked first, which is Packagist's position and workable, but names are
   cheaper to protect before they are handed out than after. A
@@ -2240,6 +2403,11 @@ Publishing, where it is offered (section 7):
 - [ ] a repository the caller cannot push to is refused, even when its manifest
       names a scope the caller owns
 - [ ] `repoOwnerId` is recorded, and the owning account is shown with the deck
+- [ ] a caller that could publish nothing is refused before the first forge
+      call, and a repository's content is read only once source authority holds
+- [ ] a tag is followed through tag objects to a commit; a tag object the forge
+      does not return is `503`, a tag of a tree or a blob `400`, never a pin
+- [ ] every store growth cap is refused with `reason: "limit"`, never truncated
 
 Ownership, where writes are offered (section 8):
 
@@ -2259,8 +2427,9 @@ Ownership, where writes are offered (section 8):
 Non-interactive publishing, where it is offered (section 8.8):
 
 - [ ] at least one path exists that completes without a browser
-- [ ] a trusted-publishing registry advertises `auth.trustedPublishing.audience`
-- [ ] a token whose `aud` is not that value is refused
+- [ ] a trusted-publishing registry advertises `url`, and as
+      `auth.trustedPublishing.audience` the origin of that `url`
+- [ ] a token whose `aud` is not exactly that origin is refused
 - [ ] `iss`, `exp`, `nbf`, and the signature are verified against the issuer's
       cached JWKS
 - [ ] bindings key on the immutable repository id, never on the repository path
@@ -2268,6 +2437,9 @@ Non-interactive publishing, where it is offered (section 8.8):
       created on its behalf
 - [ ] a pending binding requires the scope to be owned already, and expires when
       unused
+- [ ] a binding records who registered it and as what; under an organisation
+      scope only an admin or an operator registers or removes one, and only
+      theirs authorises a publish
 - [ ] a CI token is scoped narrower than its minting user, revocable on its own,
       and shown exactly once
 - [ ] a CI token satisfies name authority only; 7.1 is still established

@@ -95,7 +95,8 @@ failure; a failed first issuance leaves the registry on plain HTTP with an
 | `REGISTRY_DB` | `data/decks.json` | both | the flatdb database path |
 | `REGISTRY_ADDR` | `:8080` | `serve` | the listen address |
 | `REGISTRY_URL` | unset | `serve` | the canonical base URL advertised in discovery |
-| `REGISTRY_CLIENT_IP_HEADER` | unset | `serve` | header a trusted proxy puts the real client address in; read only on a connection from a loopback or private address |
+| `REGISTRY_CLIENT_IP_HEADER` | unset | `serve` | header a trusted proxy puts the real client address in; read only from a peer in `REGISTRY_TRUSTED_PROXIES`, and only when it holds an IP address |
+| `REGISTRY_TRUSTED_PROXIES` | unset | `serve` | CIDR ranges of the proxies whose client-address header and `CF-Ray` are believed, comma or space separated; unset believes none |
 | `REGISTRY_POLICY` | `derived` | `serve` | who may claim a scope: `derived`, `operator`, `firstcome` |
 | `REGISTRY_LOG` | unset | both | append the operational log to this file |
 | `REGISTRY_LOG_LEVEL` | `info` | both | `debug`, `info`, `warn`, `error` |
@@ -106,9 +107,11 @@ failure; a failed first issuance leaves the registry on plain HTTP with an
 | `REGISTRY_IDENTITY_BASEURL` | unset | `serve` | the provider's base URL, for a self-hosted instance |
 | `REGISTRY_IDENTITY_SECRET` | unset | `serve` | the client secret, for a provider that needs one |
 | `REGISTRY_IDENTITY_SCOPES` | per module | `serve` | override the requested scopes |
+| `REGISTRY_IDENTITY_TRUST_USERNAMES` | `0` | `serve` | trust the `oidc` provider's usernames as fixed per account; required for `oidc` with the `derived` policy or `service` source authority (below) |
 | `REGISTRY_ORG_MAX_AGE` | `168` | `serve` | hours a login's organisation memberships stay usable; `0` is off |
 | `REGISTRY_AUTH_RATE_LIMIT` | `30` | `serve` | requests a minute one client address may make to the `/auth` routes; `0` is off |
-| `REGISTRY_WRITE_RATE_LIMIT` | `60` | `serve` | writes a minute per authenticated subject; `0` is off |
+| `REGISTRY_WRITE_RATE_LIMIT` | `60` | `serve` | writes other than a publish, a minute per authenticated subject; `0` is off |
+| `REGISTRY_PUBLISH_RATE_LIMIT` | `6` | `serve` | publishes a minute per subject, CI token, or trusted repository id (a publish refused before any forge call: per client address); `0` is off |
 | `REGISTRY_READ_RATE_LIMIT` | `120` | `serve` | `/resolve-graph` and full `/search` listings a minute per client address; `0` is off |
 | `REGISTRY_TOKEN_KEY` | unset | `serve` | the HMAC secret bearer tokens are signed with |
 | `REGISTRY_CONFIG` | `config.toml` | `serve` | where the configuration file is |
@@ -125,22 +128,44 @@ failure; a failed first issuance leaves the registry on plain HTTP with an
 | `REGISTRY_FORGE_BASEURL` | unset | `serve` | the forge's API root, for a self-hosted instance |
 | `REGISTRY_FORGE_TOKEN` | unset | `serve` | a service token, where the forge needs one to read; on GitHub, also what lifts the read limit (below) |
 | `REGISTRY_FORGE_HOST` | unset | `serve` | the hostname whose URLs this forge claims |
-| `REGISTRY_MAX_IN_FLIGHT` | `32` | `serve` | requests worked on at once (below) |
-| `REGISTRY_RESPOND_TIMEOUT` | `120` | `serve` | seconds before the server answers `503` itself (below) |
+| `REGISTRY_MAX_IN_FLIGHT` | `32` | `serve` | requests worked on at once, 1 to 4096 (below) |
+| `REGISTRY_RESPOND_TIMEOUT` | `120` | `serve` | seconds before the server answers `503` itself, 1 to 3600 (below) |
 | `REGISTRY_SOURCE_AUTHORITY` | chosen | `serve` | how a publish proves push access: `login` or `service` (below) |
-| `REGISTRY_TRUSTPUB_AUDIENCE` | unset | `serve` | the `aud` a CI token must carry; gates trusted publishing |
+| `REGISTRY_TRUSTPUB_AUDIENCE` | unset | `serve` | gates trusted publishing; must be the origin of `REGISTRY_URL` |
 | `REGISTRY_TRUSTPUB_PROVIDER` | `github-actions` | `serve` | `github-actions`, `gitlab-ci`, or `gitea-actions` |
 | `REGISTRY_TRUSTPUB_ISSUER` | per provider | `serve` | the OIDC issuer, required for anything self-hosted |
 
-`REGISTRY_IDENTITY_BASEURL` and `REGISTRY_FORGE_BASEURL` must be `https` URLs,
-since users' provider tokens and the registry's forge token travel to them. An
-`http` URL is accepted only for a loopback host (`localhost`, `127.0.0.1`,
-`[::1]`); anything else is refused at boot.
+A number variable (`REGISTRY_MAX_IN_FLIGHT`, the rate limits, ...) that is not
+a whole number stops the boot with `configuration: <NAME> must be a whole
+number`; so does a `REGISTRY_TRUSTED_PROXIES` entry that is not a CIDR range.
+
+`REGISTRY_IDENTITY_BASEURL`, `REGISTRY_FORGE_BASEURL` and
+`REGISTRY_TRUSTPUB_ISSUER` must be `https` URLs, since users' provider tokens
+and the registry's forge token travel to the first two, and the issuer names
+the keys CI tokens are checked with. An `http` URL is accepted only for a
+loopback host (`localhost`, `127.0.0.1`, `[::1]`); anything else is refused at
+boot.
 
 The server's console always receives the log as human-readable text; the file
 is an extra copy and the only one that survives a restart. Both binaries write
 to the same file: the server never sees a publish and `deckadmin` never sees a
-request. Nothing rotates it; point logrotate at it.
+request. Nothing rotates it, and nothing caps its size: rotation is the
+operator's. Each record is appended with its own open and close, so logrotate's
+default rename-and-create works without `copytruncate` or a signal:
+
+```
+/srv/registry/data/registry.log {
+    size 64M
+    rotate 3
+    compress
+    missingok
+    notifempty
+}
+```
+
+What a request can add is bounded: every field is cut at 300 characters, and a
+client's publishes refused before any forge call log at their level once a
+minute, at debug after that.
 
 **Behind a proxy the access log records the proxy** unless you name the header
 carrying the real address. Unset is the safe default: the connection's peer
@@ -154,14 +179,34 @@ request, so it survives any number of hops. Behind one proxy alone use
 first entry is the client only when every proxy strips what the client sent,
 and a proxy that appends (the usual setting) leaves a forged one in front.
 
+**The header is believed only from `trustedProxies`** (`REGISTRY_TRUSTED_PROXIES`),
+the CIDR ranges the proxies connect from; empty, the default, believes no peer.
+Loopback and private addresses are not trusted by themselves: under rootless
+Docker, or on a shared network, every client can arrive from one. A value that
+is not an IP address is ignored, logged at debug (`client address header
+ignored`), and the peer counts instead, so a client cannot open a budget of its
+own by inventing values. A header set with no `trustedProxies` is warned about
+at boot.
+
+| Deployment | `trustedProxies` |
+| ---------- | ---------------- |
+| reverse proxy on the same host | `["127.0.0.1/32", "::1/128"]` |
+| proxy on the Docker bridge | the bridge gateway, such as `["172.17.0.1/32"]` |
+| Cloudflare straight to a public address | Cloudflare's ranges from `https://www.cloudflare.com/ips-v4` and `/ips-v6`; they change, so keep the list current (the registry does not fetch it) |
+| Cloudflare to a proxy in front | the proxy's range; the proxy passes `CF-Connecting-IP` on |
+
 `REGISTRY_LOG_REQUESTS` is separate from the level because an access log is wanted at
 `info` far more often than the rest of `debug`, and a container with a 30-second
 health probe otherwise fills its log with probes.
 
 ### Request ids
 
-Every request gets an id: Cloudflare's `CF-Ray` when the request carries one
-(letters, digits and `-`, at most 64), else 16 random hex digits. It is sent
+Every request gets an id: Cloudflare's `CF-Ray` when a peer in
+`trustedProxies` sent one (letters, digits and `-`, at most 64), else 16
+random hex digits. From any other peer `CF-Ray` is ignored, so a client cannot
+choose the id its lines are logged under. The id names log lines only: what
+the registry keeps per request (a publish's notes, its forge call count) is
+under a key of its own, fresh for every request. It is sent
 back as `X-Request-Id`, and every line the request writes carries it as
 `request=`, so one publish's lines are found with
 `grep 'request=a5b027ff28098e61-VIE' data/registry.log`. Behind Cloudflare the
@@ -231,14 +276,28 @@ a shorter one is refused at boot). Changing it invalidates every outstanding
 bearer token at once, the remedy if one leaks.
 
 **`REGISTRY_TRUSTPUB_AUDIENCE` gates publishing from CI** (specification 8.9). Set it
-and `POST /publish` accepts a CI identity token in place of a bearer token, and
-the discovery document advertises the audience so a job knows what to ask its CI
-system for. It is not a secret, but it must be specific to this registry (its
-hostname, for example) so that a token minted for another service is refused.
+and `POST /publish` accepts a CI identity token in place of a bearer token. The
+audience a token must carry, and the one the discovery document advertises, is
+the origin of `REGISTRY_URL`: the value a client derives from the registry URL
+it was configured with.
+
+| `REGISTRY_URL` | audience |
+|---|---|
+| `https://Registry.Example.com/` | `https://registry.example.com` |
+| `https://registry.example.com:443/jvc` | `https://registry.example.com` |
+| `https://registry.example.com:8443` | `https://registry.example.com:8443` |
+
+The variable must repeat that origin exactly. Any other value, an unset
+`REGISTRY_URL`, or one with no origin (not an absolute `http` or `https` URL, or
+one with user info, a query or a fragment) stops the boot with a message naming
+both values.
 
 The issuer's key set is fetched once at boot and held for the process, so a key
 rotation needs a restart. Fetching per request would add two round trips to
-every publish and make the registry unavailable whenever the issuer is.
+every publish and make the registry unavailable whenever the issuer is. The
+discovery document's `jwks_uri` must be `https` (loopback `http` aside), and
+both fetches must answer `200`; otherwise the server starts with a warning and
+trusted publishing off.
 
 `REGISTRY_FORGE*` configures how a publish reads a repository: resolving a tag to a
 commit and reading the manifest at it. Identity and forge are configured
@@ -281,11 +340,12 @@ database file's size** in memory (measured: a 3.9 MB file of 5,000 decks is abou
 shared deck index built from that copy, once per change of the file: at 5,000
 decks building it takes about 0.7 seconds, and the request that triggers it
 waits that long while the others wait for its copy. Listing pages show 25 decks
-at a time (`?page=`), or 10, 50 or 100 (`?size=`); 100 is the most a page holds,
-so the measurements below are the largest page.
+at a time (`?page=`), or 10, 50 or 100 (`?size=`, any other value a `400`); 100
+is the most a page holds, JSON search included, so the measurements below are
+the largest page.
 
-`REGISTRY_MAX_IN_FLIGHT` (`maxInFlight` in `config.toml`, default 32) bounds how
-many requests are handled at once; a request beyond the limit waits rather than
+`REGISTRY_MAX_IN_FLIGHT` (`maxInFlight` in `config.toml`, default 32, at most
+4096) bounds how many requests are handled at once; a request beyond the limit waits rather than
 being refused. A publish holds its place through its forge calls, so the default
 is not lower. Measured at 5,000 decks: with 8 in flight, twenty
 concurrent `/browse` requests peaked at about 0.2 GB; with 32, sixty-four
@@ -301,12 +361,13 @@ at 8 left health checks answering at once). Interpreters before
 0.24.0-dev+167 take the place first, and there 8 such connections stop the
 server; run those behind a buffering reverse proxy.
 
-A request not answered within `REGISTRY_RESPOND_TIMEOUT` seconds (default 120)
-is answered `503` by the HTTP engine, so a limit set too low for the load shows
-up as slow pages first and as those errors after. Keep the timeout above the
-slowest publish, which waits on several forge calls of up to 10 seconds each. A
-publish still waiting on its forge when the timeout passes is dropped, not
-recorded, and the operational log says so.
+A request not answered within `REGISTRY_RESPOND_TIMEOUT` seconds (default 120,
+at most 3600) is answered `503` by the HTTP engine, so a limit set too low for the load shows
+up as slow pages first and as those errors after. A publish makes no forge call
+after 75% of the timeout (90 s of 120) and answers `503` (`the forge took too
+long to answer`); each call takes up to 10 seconds, so the last one ends before
+the timeout. A publish whose client the timeout answered makes no further forge
+call, is dropped, not recorded, and the operational log says so.
 
 Repeat reads of pages and listings are answered `304 Not Modified` from a tag of
 the database file without parsing it, so a browser or caching proxy in front
@@ -319,7 +380,7 @@ Read-only: no form that writes anything, no session, no account UI.
 | Route | Is |
 | ----- | -- |
 | `/` | search, links to `/browse` and `/tags`, and the deck count (HTML), or the service index (JSON) |
-| `/search?q=` | active decks matching `q`, or every match with `&all=1` (HTML, or the JSON result set) |
+| `/search?q=` | active decks matching `q`, or every match with `&all=1` (HTML, or JSON 100 to a page) |
 | `/browse` | every deck by deck name then scope, 25 to a page (`?page=`, `?size=10\|25\|50\|100`) |
 | `/tags`, `/tag/<keyword>` | the keywords in use, and the decks carrying one |
 | `/scope/<name>` | the decks under one scope |
@@ -336,6 +397,15 @@ The feeds' links and ids are absolute, built on `url` (`REGISTRY_URL`): set it.
 Behind Cloudflare, `.atom` and `.rss` are not cached by default; a Cache Rule
 for `/feed*` with "Eligible for cache" and the origin's cache-control lets the
 edge answer them for five minutes (keep the query string in the cache key).
+
+A deck page renders the README without raw HTML, and every image in it as a
+link to the image (its alt text, or the URL where there is none); inside a link,
+such as a badge, the alt text alone. A README is rendered once per text and
+kept for an hour, within 2 s: one that takes longer, or is over 64 KiB (a
+publish refuses those; an older record may hold one), shows as "too large to
+display". Pages allow images only from the registry
+itself (`img-src 'self' data:`), so a publisher's host never learns who reads
+the page.
 
 `/` and `/search` pick their format from the request's `Accept` header, so a
 browser and a client can share one URL. Deck pages sit under `/deck/` because
@@ -401,13 +471,13 @@ and `deckadmin` never sees a request, so only the shared file shows both.
 
 | Command | Does |
 | ------- | ---- |
-| `add <deck> <version> <url> [description] [flags]` | publish a version (an upsert; see below) |
+| `add <deck> <version> <url> [description] [flags]` | publish a version (an upsert; see below; a new version within a publish's caps: 4096 per deck, 1000 decks per scope) |
 | `update ...` | an alias of `add` |
 | `remove <deck> [version]` | remove one version, or a whole deck (a scope: `remove-namespace`); a deck others moved to is kept |
 | `list [deck]` | list decks with their move records, or one deck's versions with the yanked ones marked |
 | `register-namespace <scope> [flags]` | grant a scope to a principal, or reserve it |
 | `remove-namespace <scope>` | unregister a scope no deck exists under |
-| `add-owner <scope> <subject>` | let another principal write under a scope |
+| `add-owner <scope> <subject>` | let another principal write under a scope (at most 32 co-owners) |
 | `remove-owner <scope> <subject>` | revoke a co-owner |
 | `namespaces [--owned\|--reserved]` | list registered scopes and who owns each |
 | `trust <deck or @scope> <repositoryId> [flags]` | let a CI workflow publish a deck, or every deck in a scope (8.9) |
@@ -688,8 +758,21 @@ A pending binding unused for 30 days expires: publishes through it are refused,
 
 `trust @acme <repositoryId>` binds a whole scope instead: every deck under
 `@acme`, existing or not, may be published by that workflow. A deck's own binding
-takes precedence over its scope's. Scope owners register bindings themselves
-with `POST /publishers` (see the API reference); `trust` is the operator's path.
+takes precedence over its scope's. Scope owners, and the admins of an
+organisation behind an organisation scope, register bindings themselves with
+`POST /publishers` (see the API reference); `trust` is the operator's path, and
+the only one for an organisation scope on a provider that reports no admin role.
+
+A binding records who registered it and as what; `trust` records the operator.
+Under an organisation scope only an operator's or an organisation admin's
+binding publishes. `publishers` shows each binding's creator, and marks one
+without that standing (stored before roles were recorded) `[no standing]`:
+register it again with `trust`, or have an admin do so.
+
+| Cap | Value | On reaching it |
+| --- | ----- | -------------- |
+| bindings per scope | 64 | refused; pending ones that expired are dropped first |
+| `--repository`, `--workflow`, `--refs` | 256 characters | refused |
 
 `--workflow` and `--refs` stop other jobs in that repository from publishing.
 Without a workflow, a pull-request build proposed by a contributor runs with the
@@ -758,7 +841,16 @@ Before deploying:
   that reports exactly that username, recorded by its immutable id. A publish
   then asks about that account under its current username, so later renames on
   either side do not matter. This assumes both services read one directory (one
-  LDAP or OIDC source); display names are never matched (12.5). An account
+  LDAP or OIDC source); display names are never matched (12.5).
+
+  **With `oidc` this trusts the provider's usernames.** OIDC guarantees only
+  that `sub` is stable; `preferred_username` is whatever the provider puts
+  there, and some let a user edit it. Both `service` source authority (the
+  forge account linked at login) and the `derived` claim policy (a scope
+  matching the username) would then follow an edited name to another person's
+  forge account or scope. The server refuses to start with `oidc` and either,
+  unless `REGISTRY_IDENTITY_TRUST_USERNAMES` (`identity.trustUsernames`) states
+  that the provider's usernames are unique and cannot be changed by their users. An account
   with no link (it never logged in since, or the forge has no such user) cannot
   publish until it logs in again, and a CI token acts through the link of its
   minter or the scope owner. The forge token must see every repository decks are
@@ -955,8 +1047,8 @@ variables are `REGISTRY_DATA_DIR` (default `/app/data`) and `REGISTRY_RUN_UID` /
 
 Before changing the base:
 
-- **The image is pinned to the 0.28.0 release.** Every `.j` file here declares
-  `pragma-jennifer-version: >=0.28.0`, so no older release runs it. Move the
+- **The image is pinned to the 0.29.0 release.** Every `.j` file here declares
+  `pragma-jennifer-version: >=0.29.0`, so no older release runs it. Move the
   pin only once the tests pass and the server starts on the newer version.
 - **`dev` is a moving tag.** A base taken from it needs `--pull`, or a stale
   local copy is used without warning: `docker run` does not re-check a tag it

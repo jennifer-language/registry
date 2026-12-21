@@ -241,7 +241,10 @@ An absent `kind` **MUST** be read as `"tar.gz"`, for records written before
 
 The fetched tree contains a manifest ([specs-server.md](specs-server.md) 7.0), a
 `src/` directory, and optionally
-`template/`. A client **MUST** install only `src/`, into
+`template/`. A client reads the manifest as the server does: package fields
+from `[package]` only, and a manifest with any of them at the top level
+(`name`, `version`, `description`, `license`, `urls`, `authors`, `keywords`,
+`capabilities`, `bin`, `bin-dir`) **MUST** be refused, never read from there. A client **MUST** install only `src/`, into
 `vendor/<scope>/<deck>/`, and **MUST** verify that `src/<deck>.j` is present
 (for `@acme/routeros`, `src/routeros.j`). `template/` is read at scaffold time and
 is not vendored. Everything else is ignored.
@@ -376,8 +379,19 @@ When the registry advertises `auth.trustedPublishing` and the client is running
 in a CI job whose system issues OIDC tokens, the client **SHOULD**:
 
 1. read `auth.trustedPublishing.audience` from the discovery document;
-2. ask the CI system for an identity token with exactly that audience;
-3. send it to `auth.trustedPublishing.url` in place of a bearer token.
+2. check it is the audience it expects (below), and stop if not;
+3. ask the CI system for an identity token with exactly that audience;
+4. send it to `auth.trustedPublishing.url` in place of a bearer token.
+
+The expected audience is the **origin** of the registry URL the client was
+configured with (`specs-server.md` 8.9, "The audience"): scheme and host
+lowercase, the default port and the path dropped. A client **MUST** mint a token
+only for that value. A registry reached under another name (a mirror, an
+internal hostname) advertises its own `url`'s origin, which a client **MUST**
+accept only from an explicit per-environment setting naming that audience
+(`jvc`: `$JVC_TRUSTED_AUDIENCE`), never from the manifest, the lockfile, or the
+discovery document itself: whoever controls those could otherwise have the job
+mint a token for another service.
 
 A client **MUST NOT** substitute an audience of its own, and **MUST NOT** send a
 token minted for one registry to another: the audience stops a token being
@@ -497,15 +511,23 @@ A client **MUST** be able to distinguish these, because the remedies differ:
 
 | Status | Means | Tell the user |
 | ------ | ----- | ------------- |
-| `400` | malformed request, or a manifest that failed validation | what failed, from the body |
+| `400` | malformed request, a manifest that failed validation, or a publish past a registry cap (`reason: "limit"`) | what failed, from the body |
 | `401` | missing or invalid credentials | log in again |
 | `403` | authenticated, not permitted | you do not own that scope |
 | `404` | no such deck or version | check the name and the constraint |
-| `409` | the version already exists | publishes are immutable; bump the version |
+| `409` | the version already exists, the scope claimed is already held or reserved, or a list the write adds to is full (`reason: "limit"`) | publishes are immutable; bump the version (or remove an entry first, or pick another scope) |
 | `429` | rate limited | back off and retry |
+| `503` | the forge or identity provider failed, or the registry timed out (`Retry-After` when it names a wait) | retry later; nothing was published |
 
 The body is `{"error": "<message>"}`, written for a developer in a terminal. A
-client **SHOULD** show that message rather than inventing its own.
+client **SHOULD** show that message rather than inventing its own. A `reason`
+member, where present, says the same for a program (`absent`, `host`, `limit`);
+a client decides on it, never on the message. `/resolve-graph` answers a graph
+past the registry's caps as `200` with `ok: false` and `reason: "limit"`.
+
+The deck record (`GET /deck?name=`) carries no README; a client reading one
+from it reads nothing. A registry keeps the record under 4 MiB, a client's
+reply cap, and pages `/search` (`page`, `pages`, `total`).
 
 An unknown API version answers `400` with `{"error": ..., "apis": [1]}`, which a
 client **SHOULD** distinguish from a missing deck (section 3).
@@ -548,6 +570,7 @@ A client is conformant when:
 - [ ] a `401` triggers a refresh before a full re-login, when a refresh token is held
 - [ ] publishing completes with no browser when running in CI (5.5)
 - [ ] a CI identity token is requested with the advertised audience, never one
-      the client chose
+      the client chose, and only when that audience is the origin of the
+      configured registry URL or the explicit per-environment override
 - [ ] `JVC_TOKEN` is honoured, never written to the config file, and never printed
 - [ ] no browser or device code is offered when no terminal is attached

@@ -82,12 +82,14 @@ services:
       # two coincide only on github.com.
       REGISTRY_FORGE: "github"
 
-      # Publishing from CI with no stored credential (specification 8.9). With
-      # the audience set to something specific to this registry (its hostname,
-      # for example), a CI job publishes by presenting the identity token its
-      # runner mints, with no secret in the pipeline. Not confidential: the
-      # discovery document advertises it, since a job names it when minting the
-      # token. Unset leaves trusted publishing off.
+      # Publishing from CI with no stored credential (specification 8.9): a CI
+      # job presents the identity token its runner mints, with no secret in the
+      # pipeline. The audience is the origin of REGISTRY_URL (such as
+      # https://registry.example.com); set this to exactly that origin to turn
+      # trusted publishing on, any other value stops the boot. Not
+      # confidential: the discovery document advertises it. Unset leaves
+      # trusted publishing off.
+      REGISTRY_URL: "${REGISTRY_URL:-}"
       REGISTRY_TRUSTPUB_AUDIENCE: "${REGISTRY_TRUSTPUB_AUDIENCE:-}"
       REGISTRY_TRUSTPUB_PROVIDER: "github-actions"
       # HTTPS with a Let's Encrypt certificate, stored in the data volume beside

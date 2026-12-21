@@ -25,18 +25,39 @@
 #
 # clientIpHeader = "CF-Connecting-IP"    # REGISTRY_CLIENT_IP_HEADER
 
+# The proxies whose clientIpHeader (and CF-Ray, the request id) is believed:
+# CIDR ranges of the connection peers that are proxies. Empty, the default,
+# believes no peer, a loopback or private one included, and the header is
+# ignored. A header value that is not an IP address is ignored too (logged at
+# debug), and the peer counts instead. REGISTRY_TRUSTED_PROXIES takes the list
+# comma or space separated.
+#
+#   one reverse proxy on the same host:   ["127.0.0.1/32", "::1/128"]
+#   a proxy on the Docker bridge:         ["172.17.0.1/32"]
+#   Cloudflare, the registry on a public address: Cloudflare's published
+#   ranges, https://www.cloudflare.com/ips-v4 and /ips-v6. They change: copy
+#   them from there and keep them current; the registry does not fetch them.
+#
+# trustedProxies = []                     # REGISTRY_TRUSTED_PROXIES
+
 # addr = ":8080"                    # REGISTRY_ADDR
 # db = "data/decks.json"            # REGISTRY_DB
-# Requests handled at once. Reads share one parsed copy of the database and one
-# deck index, and listings are paged, so this mostly bounds CPU; see the reference.
+# Requests handled at once, 1 to 4096. Reads share one parsed copy of the
+# database and one deck index, and listings are paged, so this mostly bounds
+# CPU; see the reference.
 # maxInFlight = 32                  # REGISTRY_MAX_IN_FLIGHT
-# Seconds a request may take before the server answers 503 itself. Keep it above
-# the slowest publish, which waits on several forge calls of up to 10 s each.
+# Seconds a request may take before the server answers 503 itself, 1 to 3600.
+# A publish makes no forge call after 75% of it (90 s of 120) and answers 503;
+# each forge call takes up to 10 s.
 # respondTimeout = 120              # REGISTRY_RESPOND_TIMEOUT
 # Requests a minute before a 429 with Retry-After: writes per authenticated
-# subject, and the two expensive reads (/resolve-graph, a full /search listing)
-# per client address. 0 turns one off. The login budget is identity.rateLimit.
+# subject; publishes per subject, CI token or trusted repository id (a refused
+# credential counts per client address); and the two expensive reads
+# (/resolve-graph, /search as JSON with an empty query) per client address. 0
+# turns one off. The login budget is identity.rateLimit. A number variable that
+# is not a whole number stops the boot.
 # writeRateLimit = 60               # REGISTRY_WRITE_RATE_LIMIT
+# publishRateLimit = 6              # REGISTRY_PUBLISH_RATE_LIMIT
 # readRateLimit = 120               # REGISTRY_READ_RATE_LIMIT
 
 # The HMAC key the registry signs its own bearer tokens with. A secret; prefer
@@ -58,6 +79,12 @@
 # baseUrl = ""                      # REGISTRY_IDENTITY_BASEURL   self-hosted instances
 # secret = ""                       # REGISTRY_IDENTITY_SECRET    providers that need one
 # scopes = ""                       # REGISTRY_IDENTITY_SCOPES
+# With provider "oidc", the derived policy and "service" source authority
+# below take the provider's preferred_username as who the caller is, and OIDC
+# does not promise it is fixed: some providers let users edit it. The server
+# refuses to start with either unless this states that the provider's
+# usernames are unique and cannot be changed by their users.
+# trustUsernames = false            # REGISTRY_IDENTITY_TRUST_USERNAMES
 # Hours a login's organisation memberships stay usable before a refresh is
 # refused and the caller must log in again (8.7). 0 turns the check off.
 # orgMaxAge = 168                   # REGISTRY_ORG_MAX_AGE
@@ -87,12 +114,15 @@
 
 [trustedPublishing]
 # Publishing from CI with no stored credential (specification 8.9). The audience
-# must be specific to this registry (its hostname, for example) so that a token
-# minted for another service is refused. Not a secret: the discovery document
-# advertises it.
+# a CI token must carry is the origin of `url` above (scheme://host[:port],
+# lowercase, default port and path dropped), what a client derives from the
+# registry URL it was given. Setting `audience` turns trusted publishing on and
+# must repeat that origin; any other value, or no `url`, stops the boot. Not a
+# secret: the discovery document advertises it.
 # audience = ""                     # REGISTRY_TRUSTPUB_AUDIENCE  ("" = disabled)
+#                                     e.g. "https://registry.example.com"
 # provider = "github-actions"       # REGISTRY_TRUSTPUB_PROVIDER
-# issuer = ""                       # REGISTRY_TRUSTPUB_ISSUER    self-hosted CI
+# issuer = ""                       # REGISTRY_TRUSTPUB_ISSUER    self-hosted CI, https
 
 [tls]
 # HTTPS with a Let's Encrypt certificate, obtained over the HTTP-01 challenge and
