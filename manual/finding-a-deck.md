@@ -61,7 +61,7 @@ Yanked versions are left out.
 ## Deck names
 
 A registry deck name is always scoped: `@scope/deck`, as in
-`@jennifer/routeros`. The scope is the owning vendor or project.
+`@deckyard/routeros`. The scope is the owning vendor or project.
 
 A bare name with no `@` and no `/` is not a registry deck: it is a module that
 ships with the interpreter, or a local file.

@@ -14,9 +14,8 @@ throughout both documents.
 
 ## Why two documents
 
-Two projects own them. This repository is the server; [jvc](https://jvc.jennifer-lang.dev/) is the client, and
-the client specification is maintained by the jvc team and lives here until it
-moves.
+Both live in this repository, the server. [jvc](https://jvc.jennifer-lang.dev/)
+is the client, and the client specification is the contract it implements.
 
 The dependency runs one way: the client specification references the server
 specification for every payload shape rather than restating it, so the two

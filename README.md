@@ -75,7 +75,7 @@ deck.toml     this project's own app manifest
 | | |
 | - | - |
 | [specs/specs-server.md](specs/specs-server.md) | the server specification, the normative contract for this project |
-| [specs/specs-client.md](specs/specs-client.md) | the client specification, headed for the jvc repository |
+| [specs/specs-client.md](specs/specs-client.md) | the client specification, which jvc implements |
 
 All three are built with [Grimoire](https://github.com/jennifer-language/grimoire) and
 served by `serve`. Grimoire builds one source directory into one output

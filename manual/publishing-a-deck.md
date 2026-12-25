@@ -95,10 +95,12 @@ steps:
   - run: jvc publish --tag ${{ github.ref_name }}
 ```
 
-Ask the registry operator to register the publisher once, giving them the deck,
-your repository's **numeric id**, and the workflow file that publishes. The id
-is used because a repository path can be renamed and re-registered by somebody
-else:
+Register the publisher once with
+[`jvc trust`](https://jvc.jennifer-lang.dev/cli.html#registering-a-trusted-publisher)
+(`jvc trust @acme/routeros acme/deck-routeros --workflow publish.yml`), or ask
+the registry operator to. It binds the deck to your repository's **numeric
+id** and the workflow file that publishes; the id is used because a repository
+path can be renamed and re-registered by somebody else:
 
 ```sh
 gh api repos/acme/deck-routeros --jq .id
